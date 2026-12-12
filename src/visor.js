@@ -6,7 +6,12 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/addons/libs/meshopt_decoder.module.js';
 import { RoomEnvironment } from 'three/addons/environments/RoomEnvironment.js';
+import { computeBoundsTree, disposeBoundsTree, acceleratedRaycast } from 'three-mesh-bvh';
 import { LANGS, LANG_NAMES, STR, detectLang } from './i18n.js';
+
+THREE.BufferGeometry.prototype.computeBoundsTree = computeBoundsTree;
+THREE.BufferGeometry.prototype.disposeBoundsTree = disposeBoundsTree;
+THREE.Mesh.prototype.raycast = acceleratedRaycast;
 
 const $ = s => document.querySelector(s);
 const esc = s => String(s).replace(/[&<>"]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;'}[c]));
@@ -27,27 +32,36 @@ function loadOverlay(l){
 // ---------------------------------------------------------------- escena
 const stage = $('#stage');
 const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true, powerPreference:'high-performance'});
-renderer.setPixelRatio(Math.min(devicePixelRatio, 2));
+renderer.setPixelRatio(Math.min(devicePixelRatio, 1.25));
 renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
 stage.appendChild(renderer.domElement);
 const scene = new THREE.Scene();
 const pmrem = new THREE.PMREMGenerator(renderer);
-scene.environment = pmrem.fromScene(new RoomEnvironment(), 0.04).texture;
+const envScene = new RoomEnvironment();
+scene.environment = pmrem.fromScene(envScene, 0.04).texture;
+envScene.dispose();
+pmrem.dispose();
 scene.environmentIntensity = 0.55;
 const camera = new THREE.PerspectiveCamera(32, innerWidth/innerHeight, 0.01, 50);
 const key = new THREE.DirectionalLight(0xfff4e6, 1.6); key.position.set(1.5, 3, 2.5); scene.add(key);
 const rim = new THREE.DirectionalLight(0x9fd0ff, 1.1); rim.position.set(-2, 1.5, -2.5); scene.add(rim);
 scene.add(new THREE.HemisphereLight(0xdfe9f2, 0x1a1410, 0.35));
 
+let needsRender = true;
+const requestRender = () => { needsRender = true; };
+
 const controls = new OrbitControls(camera, renderer.domElement);
-controls.enableDamping = true; controls.dampingFactor = 0.08;
+controls.enableDamping = true; controls.dampingFactor = 0.14;
 controls.minDistance = 0.12; controls.maxDistance = 7;
 controls.zoomToCursor = true;
+controls.addEventListener('change', requestRender);
 
 const root = new THREE.Group();
 root.position.set(-0.0006, 0.0135, -0.0965);   // pies en y=0, cuerpo centrado
+root.matrixAutoUpdate = false;
+root.updateMatrix();
 scene.add(root);
 
 // suelo: disco de sombra suave + regla de estatura
@@ -87,28 +101,43 @@ let isolated = null;   // Set de ids o null
 let selected = null, anchorLocal = null, focusMode = false;
 let labelLeft = null;   // lado de la etiqueta; con margen para que no parpadee si el punto queda en el centro
 
+let labW = 140, labH = 44;
+function syncLabelSize(){
+  const lab = $('#label');
+  labW = lab.offsetWidth || 140;
+  labH = lab.offsetHeight || 44;
+}
+
 function glassify(mat){
   mat.userData.glass = {value: 0};
+  mat.customProgramCacheKey = () => 'anat-std-glass';
   mat.onBeforeCompile = sh => {
     sh.uniforms.uGlass = mat.userData.glass;
     sh.fragmentShader = 'uniform float uGlass;\n' + sh.fragmentShader.replace('#include <opaque_fragment>',
       `#include <opaque_fragment>
-       float fres = pow(1.0 - abs(dot(normalize(normal), normalize(vViewPosition))), 2.2);
-       gl_FragColor.a = mix(gl_FragColor.a, clamp(gl_FragColor.a * 0.55 + fres * 0.75 * sqrt(gl_FragColor.a), 0.0, 1.0), uGlass);
-       gl_FragColor.rgb += uGlass * fres * 0.18 * vec3(0.75, 0.88, 1.0);`);
+       if (uGlass > 0.001) {
+         float fres = pow(1.0 - abs(dot(normalize(normal), normalize(vViewPosition))), 2.2);
+         gl_FragColor.a = mix(gl_FragColor.a, clamp(gl_FragColor.a * 0.55 + fres * 0.75 * sqrt(gl_FragColor.a), 0.0, 1.0), uGlass);
+         gl_FragColor.rgb += uGlass * fres * 0.18 * vec3(0.75, 0.88, 1.0);
+       }`);
   };
 }
 function materialFor(sysk, col){
   const k = sysk + '|' + col;
   if (matCache.has(k)) return matCache.get(k);
-  const rough = {esq:.62, teg:.55, mus:.48, car:.38, dig:.42, ner:.55, res:.5}[sysk] ?? .45;
-  const m = new THREE.MeshPhysicalMaterial({color:new THREE.Color(col), roughness:rough, metalness:0,
-    clearcoat: ['car','dig','uri','res','lin','end','rep'].includes(sysk) ? .35 : (sysk==='mus' ? .15 : 0), clearcoatRoughness:.4,
-    sheen: sysk==='mus' ? .4 : 0, sheenColor:new THREE.Color('#ff9a8a'), sheenRoughness:.6, side:THREE.FrontSide});
+  const rough = {esq:.58, teg:.52, mus:.44, car:.28, dig:.32, ner:.48, res:.38}[sysk] ?? .38;
+  const glossy = ['car','dig','uri','res','lin','end','rep'].includes(sysk);
+  const m = new THREE.MeshStandardMaterial({
+    color: new THREE.Color(col),
+    roughness: rough,
+    metalness: glossy ? 0.06 : 0.02,
+    envMapIntensity: glossy ? 0.95 : 0.65,
+    side: THREE.FrontSide,
+  });
   m.userData.sys = sysk; glassify(m);
   matCache.set(k, m); return m;
 }
-const hlMat = new THREE.MeshPhysicalMaterial({color:0xf2c46d, emissive:0xf2a13d, emissiveIntensity:.35, roughness:.35, clearcoat:.5});
+const hlMat = new THREE.MeshStandardMaterial({color:0xf2c46d, emissive:0xf2a13d, emissiveIntensity:.35, roughness:.32, metalness:0.05});
 // silueta visible a través de otras estructuras
 const ghostMat = new THREE.MeshBasicMaterial({color:0xf2c46d, transparent:true, opacity:.22, depthTest:false, depthWrite:false});
 const ghost = new THREE.Mesh(new THREE.BufferGeometry(), ghostMat); ghost.renderOrder = 999; ghost.visible = false;
@@ -121,6 +150,7 @@ function applyOpacity(){
     if (m.transparent !== tr){ m.transparent = tr; m.needsUpdate = true; }
     m.depthWrite = !tr; m.userData.glass.value = tr ? 1 : 0;
   }
+  requestRender();
 }
 function isVisible(id){
   const P = PARTS[id]; const c = CONC[P.p.c];
@@ -130,18 +160,30 @@ function isVisible(id){
 function applyVisibility(){
   for (const id in PARTS){ const P = PARTS[id]; if (P.mesh) P.mesh.visible = isVisible(id); }
   refreshListStates();
+  requestRender();
 }
 
 // ---------------------------------------------------------------- carga de datos
 const loader = new GLTFLoader(); loader.setMeshoptDecoder(MeshoptDecoder);
-const ORDER = ['teg','mus','esq','ner','car','res','dig','uri','rep','end','lin'];
+const ORDER = ['esq','teg','car','res','dig','uri','rep','end','lin','ner','mus'];
 const progress = {};
+function loadScript(src){
+  return new Promise((ok, fail) => {
+    const sc = document.createElement('script');
+    sc.src = src; sc.async = true; sc.onload = ok; sc.onerror = fail;
+    document.head.appendChild(sc);
+  });
+}
+async function decodeBase64Buffer(b64){
+  const res = await fetch('data:application/octet-stream;base64,' + b64);
+  return res.arrayBuffer();
+}
 async function boot(){
   DATA = window.ANAT_DATA;
   BASE_SYS = DATA.systems; BASE_CONC = DATA.concepts;
   BASE_CONC.forEach(c => c.gk = c.g);   // clave de grupo estable, independiente del idioma
   BASE_SYS.forEach(s => { sysState[s.k] = {on:true, op: s.k==='teg' ? 0.28 : 1}; });
-  DATA.parts.forEach(p => PARTS[p.id] = {p, mesh:null});
+  DATA.parts.forEach(p => PARTS[p.id] = {p, mesh:null, worldBox:null});
   try { await loadOverlay(lang); } catch (e) { console.warn('Sin traducción para', lang); lang = 'es'; }
   localize(); applyStatic();
   buildSystemsUI(); renderInfo(); applyOpacity();
@@ -149,34 +191,107 @@ async function boot(){
   const upd = () => { const got = Object.values(progress).reduce((a,b)=>a+b,0); const pct = Math.min(100, Math.round(got/total*100));
     $('#lbar').style.width = pct+'%'; $('#lpct').textContent = pct+' %'; };
   let done = 0;
-  // las mallas se publican como GLB codificado en base64 (.txt)
-  // versión autónoma: las mallas vienen en models/*.js como GLB codificado en base64
+
   async function fetchModel(sk){
-    const txt = (window.ANAT_MODELS || {})[sk]; if (!txt) throw new Error('falta models/' + sk + '.js');
-    const bin = Uint8Array.from(atob(txt), c => c.charCodeAt(0));
-    progress[sk] = DATA.files[sk].bytes; upd();
-    return bin.buffer;
-  }
-  await Promise.all(ORDER.map(async sk => {
+    const expectedBytes = DATA.files[sk].bytes;
     try {
-      const buf = await fetchModel(sk);
-      const gltf = await loader.parseAsync(buf, '');
-      gltf.scene.traverse(o => {
-        if (!o.isMesh) return;
-        const id = PARTS[o.name] ? o.name : (o.parent && PARTS[o.parent.name] ? o.parent.name : null);
-        if (!id) return; const P = PARTS[id];
-        if (!o.geometry.attributes.normal) o.geometry.computeVertexNormals();
-        o.material = materialFor(sk, P.p.col);
-        o.userData.id = id; P.mesh = o;
-        o.visible = isVisible(id);
-      });
-      root.add(gltf.scene);
-      progress[sk] = DATA.files[sk].bytes; upd();
-      done++; $('#ltxt').textContent = t('systemReady', SYS[sk].n, done, ORDER.length);
-    } catch (err) { $('#err').hidden = false; $('#err').textContent = t('errSystem', SYS[sk].n); console.error(err); }
-  }));
+      const res = await fetch(`models/${sk}.glb`);
+      if (res.ok){
+        const rawLen = Number(res.headers.get('X-Raw-Length')) || Math.round(expectedBytes * 0.75);
+        if (res.body){
+          const reader = res.body.getReader();
+          const chunks = [];
+          let gotRaw = 0;
+          while (true){
+            const {done: fin, value} = await reader.read();
+            if (fin) break;
+            chunks.push(value);
+            gotRaw += value.byteLength;
+            progress[sk] = Math.min(expectedBytes, Math.round((gotRaw / rawLen) * expectedBytes));
+            upd();
+          }
+          const merged = new Uint8Array(gotRaw);
+          let off = 0;
+          for (const ch of chunks){ merged.set(ch, off); off += ch.byteLength; }
+          progress[sk] = expectedBytes; upd();
+          return merged.buffer;
+        }
+        const buf = await res.arrayBuffer();
+        progress[sk] = expectedBytes; upd();
+        return buf;
+      }
+    } catch {}
+    // Fallback si no existe ruta .glb (p. ej. hosting estático puro)
+    if (!(window.ANAT_MODELS || {})[sk]) await loadScript(`models/${sk}.js`);
+    const txt = (window.ANAT_MODELS || {})[sk];
+    if (!txt) throw new Error('falta models/' + sk + '.js');
+    const buf = await decodeBase64Buffer(txt);
+    delete window.ANAT_MODELS[sk];
+    progress[sk] = expectedBytes; upd();
+    return buf;
+  }
+
+  let parseChain = Promise.resolve();
+  const queueParse = (sk, bufPromise) => {
+    parseChain = parseChain.then(async () => {
+      try {
+        const buf = await bufPromise;
+        const gltf = await loader.parseAsync(buf, '');
+        gltf.scene.matrixAutoUpdate = false;
+        root.add(gltf.scene);
+        gltf.scene.updateMatrixWorld(true);
+        gltf.scene.traverse(o => {
+          o.matrixAutoUpdate = false;
+          if (!o.isMesh) return;
+          const id = PARTS[o.name] ? o.name : (o.parent && PARTS[o.parent.name] ? o.parent.name : null);
+          if (!id) return; const P = PARTS[id];
+          if (!o.geometry.attributes.normal) o.geometry.computeVertexNormals();
+          o.geometry.computeBoundingBox();
+          o.material = materialFor(sk, P.p.col);
+          o.userData.id = id; P.mesh = o;
+          P.worldBox = new THREE.Box3().setFromObject(o);
+          o.visible = isVisible(id);
+        });
+        applyOpacity();
+        requestRender();
+        done++; $('#ltxt').textContent = t('systemReady', SYS[sk].n, done, ORDER.length);
+        // Cede un frame para mantener la interfaz fluida y mostrar cada sistema al instante
+        await new Promise(r => requestAnimationFrame(r));
+      } catch (err) { $('#err').hidden = false; $('#err').textContent = t('errSystem', SYS[sk].n); console.error(err); }
+    });
+    return parseChain;
+  };
+
+  // Descarga en paralelo con límite de concurrencia para priorizar capas ligeras/visibles
+  let nextIdx = 0;
+  const parsedTasks = [];
+  const workers = Array.from({length: 3}, async () => {
+    while (nextIdx < ORDER.length){
+      const sk = ORDER[nextIdx++];
+      try {
+        const buf = await fetchModel(sk);
+        parsedTasks.push(queueParse(sk, Promise.resolve(buf)));
+      } catch (err) {
+        $('#err').hidden = false; $('#err').textContent = t('errSystem', SYS[sk].n); console.error(err);
+      }
+    }
+  });
+  await Promise.all(workers);
+  await Promise.all(parsedTasks);
   applyOpacity();
+  requestRender();
   $('#ltxt').textContent = t('modelDone'); setTimeout(()=>$('#loader').classList.add('done'), 700);
+  // Preconstruye árboles BVH en ratos libres para que señalar cualquier estructura sea instantáneo
+  const bvhQueue = Object.values(PARTS).map(p => p.mesh).filter(m => m && !m.geometry.boundsTree);
+  const scheduleIdle = window.requestIdleCallback || (fn => setTimeout(() => fn({timeRemaining: () => 4}), 16));
+  const buildIdleBVH = deadline => {
+    while (bvhQueue.length && deadline.timeRemaining() > 1){
+      const m = bvhQueue.pop();
+      if (m && m.geometry && !m.geometry.boundsTree) m.geometry.computeBoundsTree();
+    }
+    if (bvhQueue.length) scheduleIdle(buildIdleBVH);
+  };
+  scheduleIdle(buildIdleBVH);
 }
 
 // ---------------------------------------------------------------- UI: sistemas
@@ -206,7 +321,7 @@ async function setLang(l){
   localize(); applyStatic(); buildSystemsUI();
   openSys.forEach(k => { const el = document.querySelector(`.sys[data-sys="${k}"]`); if (el){ el.classList.add('open'); el.querySelector('.sysname').setAttribute('aria-expanded', 'true'); } });
   openGrp.forEach(g => document.querySelector(`.grp[data-gid="${CSS.escape(g)}"] .grow button`)?.click());
-  if (selected){ const c = CONC[PARTS[selected].p.c]; $('#label .ln').textContent = c.n; $('#label .ls').textContent = [SYS[c.s].n, SIDE[PARTS[selected].p.sd]].filter(Boolean).join(' · '); }
+  if (selected){ const c = CONC[PARTS[selected].p.c]; $('#label .ln').textContent = c.n; $('#label .ls').textContent = [SYS[c.s].n, SIDE[PARTS[selected].p.sd]].filter(Boolean).join(' · '); syncLabelSize(); }
   renderInfo(); refreshListStates();
   if ($('#q').value) $('#q').dispatchEvent(new Event('input'));
 }
@@ -330,18 +445,19 @@ function select(id, hitPoint, fly){
   else { P.mesh.geometry.computeBoundingBox(); anchorLocal = P.mesh.geometry.boundingBox.getCenter(new THREE.Vector3()); }
   $('#label .ln').textContent = c.n;
   $('#label .ls').textContent = [SYS[c.s].n, SIDE[P.p.sd]].filter(Boolean).join(' · ');
-  renderInfo(); refreshListStates(); applyOpacity();
+  syncLabelSize();
+  renderInfo(); refreshListStates(); applyOpacity(); requestRender();
   if (fly){ focusMode = true; applyOpacity(); renderInfo(); focusSel(); }
 }
 function deselect(){
   if (!selected) return;
   const P = PARTS[selected]; if (P.mesh) P.mesh.material = materialFor(CONC[P.p.c].s, P.p.col);
   ghost.removeFromParent(); ghost.visible = false; focusMode = false;
-  selected = null; anchorLocal = null; renderInfo(); refreshListStates(); applyOpacity();
+  selected = null; anchorLocal = null; renderInfo(); refreshListStates(); applyOpacity(); requestRender();
 }
 function focusSel(){
   if (!selected) return;
-  const box = new THREE.Box3().setFromObject(PARTS[selected].mesh);
+  const box = PARTS[selected].worldBox || new THREE.Box3().setFromObject(PARTS[selected].mesh);
   const ctr = box.getCenter(new THREE.Vector3()); const size = box.getSize(new THREE.Vector3()).length();
   const dir = camera.position.clone().sub(controls.target).normalize();
   const dist = Math.max(0.5, size * 2.8);
@@ -359,14 +475,15 @@ function exitIsolate(){ isolated = null; }
 
 // ---------------------------------------------------------------- cámara
 let fly = null;
-function flyTo(pos, target, ms = 750){
+function flyTo(pos, target, ms = 480){
   fly = {p0:camera.position.clone(), t0:controls.target.clone(), p1:pos, t1:target, s:performance.now(), ms: matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : ms};
+  requestRender();
 }
 const VIEWS = {front:[0,0.95,3.3], back:[0,0.95,-3.3], right:[-3.3,0.95,0], left:[3.3,0.95,0], top:[0,4.2,0.35]};
 function setView(v){ const t = new THREE.Vector3(0, v==='top'?0.9:0.88, 0); flyTo(new THREE.Vector3(...VIEWS[v]), t); }
 document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
 camera.position.set(0.9, 1.15, 3.1); controls.target.set(0, 0.9, 0); controls.update();
-$('#spin').addEventListener('click', e => { controls.autoRotate = !controls.autoRotate; controls.autoRotateSpeed = 1.2; e.currentTarget.setAttribute('aria-pressed', controls.autoRotate); });
+$('#spin').addEventListener('click', e => { controls.autoRotate = !controls.autoRotate; controls.autoRotateSpeed = 1.2; e.currentTarget.setAttribute('aria-pressed', controls.autoRotate); requestRender(); });
 $('#reset').addEventListener('click', () => {
   hiddenGroups.clear(); hiddenParts.clear(); isolated = null; focusMode = false;
   DATA.systems.forEach(s => { sysState[s.k] = {on:true, op: s.k==='teg' ? .28 : 1}; });
@@ -376,20 +493,40 @@ $('#reset').addEventListener('click', () => {
 });
 
 // ---------------------------------------------------------------- picking
-const ray = new THREE.Raycaster(); const ndc = new THREE.Vector2();
+const ray = new THREE.Raycaster(); ray.firstHitOnly = true; const ndc = new THREE.Vector2(); const _boxPt = new THREE.Vector3();
 function pick(x, y){
   const r = renderer.domElement.getBoundingClientRect();
   ndc.set((x - r.left)/r.width*2-1, -(y - r.top)/r.height*2+1);
   ray.setFromCamera(ndc, camera);
-  const objs = []; for (const id in PARTS){ const m = PARTS[id].mesh; if (m && m.visible) objs.push(m); }
-  const hits = ray.intersectObjects(objs, false);
-  // ignorar capas muy transparentes (< 15 %) para poder «atravesarlas»
-  // capas semitransparentes (p. ej. la piel en modo fantasma) solo se seleccionan si no hay nada opaco detrás
-  const ok = (h, min) => h.object.material === hlMat || h.object.material.opacity >= min;
-  return hits.find(h => ok(h, 0.6)) || hits.find(h => ok(h, 0.15)) || null;
+  const opaque = [], semi = [];
+  for (const id in PARTS){
+    const P = PARTS[id], m = P.mesh;
+    if (!m || !m.visible) continue;
+    const isSel = m.material === hlMat;
+    const op = isSel ? 1 : m.material.opacity;
+    if (!isSel && op < 0.15) continue;
+    if (P.worldBox && !ray.ray.intersectBox(P.worldBox, _boxPt)) continue;
+    const boxDist = P.worldBox ? ray.ray.origin.distanceTo(_boxPt) : 0;
+    (isSel || op >= 0.6 ? opaque : semi).push({m, boxDist});
+  }
+  const testList = list => {
+    list.sort((a, b) => a.boxDist - b.boxDist);
+    let best = null, bestDist = Infinity;
+    for (let i = 0; i < list.length; i++){
+      if (list[i].boxDist > bestDist) break;
+      const m = list[i].m;
+      if (!m.geometry.boundsTree) m.geometry.computeBoundsTree();
+      const hits = ray.intersectObject(m, false);
+      if (hits.length && hits[0].distance < bestDist){
+        best = hits[0]; bestDist = best.distance;
+      }
+    }
+    return best;
+  };
+  return testList(opaque) || testList(semi) || null;
 }
 let down = null, hoverPending = false, lastMove = null;
-renderer.domElement.addEventListener('pointerdown', e => { down = {x:e.clientX, y:e.clientY}; });
+renderer.domElement.addEventListener('pointerdown', e => { down = {x:e.clientX, y:e.clientY}; $('#tip').style.transform = 'translate(-9999px,0)'; });
 renderer.domElement.addEventListener('pointerup', e => {
   if (!down) return; const d = Math.hypot(e.clientX-down.x, e.clientY-down.y); down = null;
   if (d > 5) return;
@@ -397,11 +534,16 @@ renderer.domElement.addEventListener('pointerup', e => {
   if (h) { select(h.object.userData.id, h.point, false); if (innerWidth <= 900) showTab('right'); }
   else deselect();
 });
-renderer.domElement.addEventListener('pointermove', e => { if (e.pointerType !== 'mouse') return; lastMove = e; if (!hoverPending){ hoverPending = true; requestAnimationFrame(doHover); } });
-renderer.domElement.addEventListener('pointerleave', () => { $('#tip').style.transform = 'translate(-9999px,0)'; });
+renderer.domElement.addEventListener('pointermove', e => {
+  if (e.pointerType !== 'mouse' || down) return;
+  lastMove = e;
+  if (!hoverPending){ hoverPending = true; requestAnimationFrame(doHover); }
+});
+renderer.domElement.addEventListener('pointerleave', () => { lastMove = null; $('#tip').style.transform = 'translate(-9999px,0)'; });
 function doHover(){
-  hoverPending = false; const e = lastMove; const tip = $('#tip');
-  if (!e || e.buttons || !DATA) { tip.style.transform = 'translate(-9999px,0)'; return; }
+  hoverPending = false;
+  const e = lastMove; const tip = $('#tip');
+  if (!e || e.buttons || down || !DATA) { tip.style.transform = 'translate(-9999px,0)'; return; }
   const h = pick(e.clientX, e.clientY);
   if (!h){ tip.style.transform = 'translate(-9999px,0)'; renderer.domElement.style.cursor = ''; return; }
   const P = PARTS[h.object.userData.id];
@@ -435,6 +577,7 @@ function fitView(){
   camera.zoom = Math.min(1, free / H * 1.08);
   camera.setViewOffset(W, H, 0, (botH - topH) / 2, W, H);
   camera.updateProjectionMatrix();
+  requestRender();
 }
 document.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
 function layout(){
@@ -445,15 +588,32 @@ function layout(){
 layout(); fitView();
 
 // ---------------------------------------------------------------- bucle
-addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); layout(); fitView(); });
+addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); layout(); fitView(); if (selected) syncLabelSize(); requestRender(); });
 const v3 = new THREE.Vector3(), T0 = performance.now();
+let lastPulseAt = 0;
 function tick(){
   requestAnimationFrame(tick);
-  const t = (performance.now() - T0) / 1000;
-  if (fly){ let k = Math.min(1, (performance.now()-fly.s)/fly.ms); k = k<.5 ? 4*k*k*k : 1-Math.pow(-2*k+2,3)/2;
-    camera.position.lerpVectors(fly.p0, fly.p1, k); controls.target.lerpVectors(fly.t0, fly.t1, k); if (k >= 1) fly = null; }
-  controls.update();
-  hlMat.emissiveIntensity = 0.28 + 0.14 * Math.sin(t * 3.2); ghostMat.opacity = 0.16 + 0.08 * Math.sin(t * 3.2);
+  const now = performance.now();
+  let moved = false;
+  if (fly){
+    let k = Math.min(1, (now - fly.s) / fly.ms);
+    k = k < .5 ? 4*k*k*k : 1 - Math.pow(-2*k + 2, 3) / 2;
+    camera.position.lerpVectors(fly.p0, fly.p1, k);
+    controls.target.lerpVectors(fly.t0, fly.t1, k);
+    if (k >= 1) fly = null;
+    moved = true;
+  }
+  if (controls.update()) moved = true;
+  if (controls.autoRotate) moved = true;
+  const pulseDue = selected && (now - lastPulseAt >= 50);
+  if (!moved && !needsRender && !pulseDue) return;
+  needsRender = false;
+  if (selected){
+    lastPulseAt = now;
+    const t = (now - T0) / 1000;
+    hlMat.emissiveIntensity = 0.28 + 0.14 * Math.sin(t * 3.2);
+    ghostMat.opacity = 0.16 + 0.08 * Math.sin(t * 3.2);
+  }
   renderer.render(scene, camera);
   // etiqueta
   const lab = $('#label'), line = $('#lline'), dot = $('#ldot');
@@ -461,7 +621,7 @@ function tick(){
     v3.copy(anchorLocal); PARTS[selected].mesh.localToWorld(v3); v3.project(camera);
     const x = (v3.x*.5+.5)*innerWidth, y = (-v3.y*.5+.5)*innerHeight;
     if (v3.z < 1){
-      const w = lab.offsetWidth, hgt = lab.offsetHeight;
+      const w = labW, hgt = labH;
       if (labelLeft === null || Math.abs(x - innerWidth*0.5) > 40) labelLeft = x > innerWidth*0.5;
       const leftSide = labelLeft;
       let lx = leftSide ? x - 70 - w : x + 70, ly = y - 70 - hgt/2;
