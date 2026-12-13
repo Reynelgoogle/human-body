@@ -1,4 +1,4 @@
-// Anatomía en capas — código fuente del visor (módulo ES).
+// Atlas de Anatomía Humana — código fuente del visor (módulo ES).
 // Se empaqueta en app.js con:  npm install && npm run build
 // Datos: window.ANAT_DATA (data/anatomia.js) y window.ANAT_MODELS (models/*.js).
 import * as THREE from 'three';
@@ -62,6 +62,7 @@ renderer.setPixelRatio(renderScale);
 renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
+renderer.localClippingEnabled = true;
 stage.appendChild(renderer.domElement);
 renderer.domElement.addEventListener('webglcontextlost', e => { e.preventDefault(); }, false);
 renderer.domElement.addEventListener('webglcontextrestored', () => { requestRender(); }, false);
@@ -92,32 +93,6 @@ root.matrixAutoUpdate = false;
 root.updateMatrix();
 scene.add(root);
 
-// suelo: disco de sombra suave + regla de estatura
-(function floor(){
-  const c = document.createElement('canvas'); c.width = c.height = 256;
-  const g = c.getContext('2d'); const gr = g.createRadialGradient(128,128,0,128,128,128);
-  gr.addColorStop(0,'rgba(0,0,0,.55)'); gr.addColorStop(.6,'rgba(0,0,0,.18)'); gr.addColorStop(1,'rgba(0,0,0,0)');
-  g.fillStyle = gr; g.fillRect(0,0,256,256);
-  const m = new THREE.Mesh(new THREE.PlaneGeometry(1.4,1.0), new THREE.MeshBasicMaterial({map:new THREE.CanvasTexture(c), transparent:true, depthWrite:false}));
-  m.rotation.x = -Math.PI/2; m.position.y = 0.001; scene.add(m);
-  const ring = new THREE.Mesh(new THREE.RingGeometry(0.62,0.623,128), new THREE.MeshBasicMaterial({color:0x6f8392, transparent:true, opacity:.35, side:THREE.DoubleSide}));
-  ring.rotation.x = -Math.PI/2; ring.position.y = 0.002; scene.add(ring);
-  // regla vertical 0–170 cm
-  const ruler = new THREE.Group(); ruler.position.set(0.42, 0, -0.12);
-  const pts = [new THREE.Vector3(0,0,0), new THREE.Vector3(0,1.7,0)];
-  for (let cm=0; cm<=170; cm+=5){ const w = cm%50===0 ? 0.04 : (cm%10===0 ? 0.022 : 0.011); pts.push(new THREE.Vector3(0,cm/100,0), new THREE.Vector3(-w,cm/100,0)); }
-  ruler.add(new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints(pts), new THREE.LineBasicMaterial({color:0x8fa3b1, transparent:true, opacity:.55})));
-  const txt = (t, y, big) => { const cv = document.createElement('canvas'); cv.width=256; cv.height=64; const x = cv.getContext('2d');
-    x.font = `${big?500:400} 34px "IBM Plex Mono", monospace`; x.fillStyle = big ? '#f2c46d' : '#9fb1bd'; x.textBaseline='middle'; x.fillText(t, 6, 32);
-    const s = new THREE.Sprite(new THREE.SpriteMaterial({map:new THREE.CanvasTexture(cv), transparent:true, depthWrite:false})); s.scale.set(0.16,0.04,1); s.position.set(0.09, y, 0); ruler.add(s); };
-  [0,50,100,150].forEach(v => txt(v+' cm', v/100));
-  txt('≈166 cm', 1.655, true);
-  const top = new THREE.LineSegments(new THREE.BufferGeometry().setFromPoints([new THREE.Vector3(-0.3,1.655,0), new THREE.Vector3(0.0,1.655,0)]), new THREE.LineDashedMaterial({color:0xf2c46d, dashSize:.012, gapSize:.01, transparent:true, opacity:.6}));
-  top.computeLineDistances(); ruler.add(top);
-  scene.add(ruler);
-  window.__ruler = ruler;
-})();
-
 // ---------------------------------------------------------------- estado
 let DATA, SYS = {}, CONC, PARTS = {};  // PARTS[id] = {p, mesh, worldMatrix, worldBox, range, sys}
 let BASE_SYS, BASE_CONC;
@@ -130,6 +105,20 @@ const hiddenParts = new Set();
 let isolated = null;   // Set de ids o null
 let selected = null, anchorLocal = null, focusMode = false;
 let labelLeft = null;   // lado de la etiqueta; con margen para que no parpadee si el punto queda en el centro
+
+// corte anatómico (planos de recorte globales)
+const clipPlane = new THREE.Plane(new THREE.Vector3(-1,0,0), 0.6);
+const clipPlanes = [clipPlane];
+const sectionState = {on:false, axis:'sagital', pos:50};
+let bodyBox = null;     // se calcula al terminar de cargar
+const BODY_FALLBACK = {min:{x:-0.36, y:0.02, z:-0.22}, max:{x:0.36, y:1.7, z:0.24}};
+
+// etiquetas sobre el modelo
+let labelsOn = false, labelsAt = 0, labelsKey = '';
+let activePanel = 'systems';
+
+// práctica
+const quiz = {on:false, target:null, hits:0, misses:0, streak:0, best:0, timer:0};
 
 let labW = 140, labH = 44;
 function syncLabelSize(){
@@ -163,18 +152,20 @@ function systemMaterialFor(sysk){
     metalness: glossy ? 0.06 : 0.02,
     envMapIntensity: glossy ? 0.95 : 0.65,
     side: THREE.FrontSide,
+    clippingPlanes: sectionState.on ? clipPlanes : null,
   });
   m.userData.sys = sysk; glassify(m);
   sysMats.set(sysk, m); return m;
 }
 const hlMat = new THREE.MeshStandardMaterial({
-  color:0xf2c46d, emissive:0xf2a13d, emissiveIntensity:.35, roughness:.32, metalness:0.05,
+  color:0xffc45c, emissive:0xff9b2f, emissiveIntensity:.35, roughness:.32, metalness:0.05,
   polygonOffset:true, polygonOffsetFactor:-1, polygonOffsetUnits:-1,
+  clippingPlanes: sectionState.on ? clipPlanes : null,
 });
 const hlMesh = new THREE.Mesh(new THREE.BufferGeometry(), hlMat);
 hlMesh.matrixAutoUpdate = false; hlMesh.frustumCulled = false; hlMesh.visible = false; scene.add(hlMesh);
 // silueta visible a través de otras estructuras
-const ghostMat = new THREE.MeshBasicMaterial({color:0xf2c46d, transparent:true, opacity:.22, depthTest:false, depthWrite:false});
+const ghostMat = new THREE.MeshBasicMaterial({color:0xffc45c, transparent:true, opacity:.22, depthTest:false, depthWrite:false, clippingPlanes: sectionState.on ? clipPlanes : null});
 const ghost = new THREE.Mesh(new THREE.BufferGeometry(), ghostMat);
 ghost.matrixAutoUpdate = false; ghost.frustumCulled = false; ghost.renderOrder = 999; ghost.visible = false; scene.add(ghost);
 
@@ -315,7 +306,8 @@ async function boot(){
   root.updateMatrixWorld(true);
   try { await loadOverlay(lang); } catch (e) { console.warn('Sin traducción para', lang); lang = 'es'; }
   localize(); applyStatic();
-  buildSystemsUI(); renderInfo(); applyOpacity();
+  buildSystemsUI(); buildViewsUI(); renderInfo(); applyOpacity();
+  refreshPanelTitle(); syncRail();
   const total = Object.values(DATA.files).reduce((a,f)=>a+f.bytes,0);
   const upd = () => { const got = Object.values(progress).reduce((a,b)=>a+b,0); const pct = Math.min(100, Math.round(got/total*100));
     $('#lbar').style.width = pct+'%'; $('#lpct').textContent = pct+' %'; };
@@ -418,13 +410,18 @@ async function boot(){
   });
   await Promise.all(workers);
   await Promise.all(parsedTasks);
+  // caja real del cuerpo para situar los planos de corte
+  bodyBox = new THREE.Box3();
+  for (const id in PARTS){ const P = PARTS[id]; if (P.worldBox) bodyBox.union(P.worldBox); }
+  if (bodyBox.isEmpty()) bodyBox = new THREE.Box3(new THREE.Vector3(BODY_FALLBACK.min.x, BODY_FALLBACK.min.y, BODY_FALLBACK.min.z), new THREE.Vector3(BODY_FALLBACK.max.x, BODY_FALLBACK.max.y, BODY_FALLBACK.max.z));
+  updateSectionPlane();
   applyVisibility();
   applyOpacity();
   renderer.compile(scene, camera);
   requestRender();
   $('#ltxt').textContent = t('modelDone'); setTimeout(()=>$('#loader').classList.add('done'), 700);
   if (SOFTWARE_GL) setTimeout(showGpuWarn, 1700);
-  if (location.search.includes('debug')) window.__anat = { renderer, scene, camera, controls, root, PARTS, DATA, sysMats, sysBatches, sysState, hlMat, ghostMat, pick, select, deselect, applyOpacity, applyVisibility, rebuildSystemIndices, requestRender, gpu: GPU_INFO, softwareGL: SOFTWARE_GL };
+  if (location.search.includes('debug')) window.__anat = { renderer, scene, camera, controls, root, PARTS, DATA, sysMats, sysBatches, sysState, hlMat, ghostMat, pick, select, deselect, applyOpacity, applyVisibility, rebuildSystemIndices, requestRender, gpu: GPU_INFO, softwareGL: SOFTWARE_GL, quiz, quizAnswer, sectionState, setSection, setView, setLang, labelsOn };
   // Preconstruye árboles BVH en ratos libres para que señalar cualquier estructura sea instantáneo
   const bvhQueue = Object.values(PARTS).map(p => p.mesh).filter(m => m && !m.geometry.boundsTree);
   const scheduleIdle = window.requestIdleCallback || (fn => setTimeout(() => fn({timeRemaining: () => 4}), 16));
@@ -455,9 +452,11 @@ function applyStatic(){
   document.querySelectorAll('[data-i18n-attr]').forEach(el => el.dataset.i18nAttr.split(';').forEach(p => { const [a, k] = p.split(':'); el.setAttribute(a, t(k)); }));
   const next = LANGS[(LANGS.indexOf(lang) + 1) % LANGS.length];
   $('#lang').textContent = next.toUpperCase(); $('#lang').title = LANG_NAMES[next];
-  const st = $('#stats');
-  if (DATA && st){ const nConc = new Set(DATA.parts.map(p => p.c)).size; st.textContent = t('stats', DATA.parts.length, nConc, DATA.systems.length); }
+  const st = $('#statusText');
+  if (DATA && st) st.textContent = t('statusHint');
   syncDockToggleLabel();
+  syncToolButtons();
+  refreshPanelTitle();
   renderGpuWarn();
 }
 // Aviso (solo si el 3D se está dibujando por software): explica por qué va lento.
@@ -480,11 +479,12 @@ async function setLang(l){
   lang = l; try { localStorage.setItem('lang', l); } catch (e) {}
   const openSys = [...document.querySelectorAll('.sys.open')].map(el => el.dataset.sys);
   const openGrp = [...document.querySelectorAll('.grp.open')].map(el => el.dataset.gid);
-  localize(); applyStatic(); buildSystemsUI();
+  localize(); applyStatic(); buildSystemsUI(); buildViewsUI();
   openSys.forEach(k => { const el = document.querySelector(`.sys[data-sys="${k}"]`); if (el){ el.classList.add('open'); el.querySelector('.sysname').setAttribute('aria-expanded', 'true'); } });
   openGrp.forEach(g => document.querySelector(`.grp[data-gid="${CSS.escape(g)}"] .grow button`)?.click());
   if (selected){ const c = CONC[PARTS[selected].p.c]; $('#label .ln').textContent = c.n; $('#label .ls').textContent = [SYS[c.s].n, SIDE[PARTS[selected].p.sd]].filter(Boolean).join(' · '); syncLabelSize(); }
-  renderInfo(); refreshListStates();
+  labelsKey = '';
+  renderInfo(); refreshListStates(); renderQuiz(); refreshPanelTitle();
   if ($('#q').value) $('#q').dispatchEvent(new Event('input'));
 }
 $('#lang').addEventListener('click', () => setLang(LANGS[(LANGS.indexOf(lang) + 1) % LANGS.length]));
@@ -540,6 +540,13 @@ function refreshListStates(){
 }
 function setSys(k, on){ sysState[k].on = on; exitIsolate(); applyVisibility(); }
 function markPeel(n){ document.querySelectorAll('[data-peel]').forEach(b => b.setAttribute('aria-pressed', String(+b.dataset.peel === n))); }
+document.querySelectorAll('#showAllBtn, #hideAllBtn').forEach(b => b.addEventListener('click', () => {
+  const show = b.id === 'showAllBtn';
+  if (show){ hiddenParts.clear(); hiddenGroups.clear(); }
+  DATA.systems.forEach(s => sysState[s.k].on = show);
+  if (selected && !isVisible(selected)) deselect();
+  exitIsolate(); applyVisibility(); markPeel(-1);
+}));
 document.querySelectorAll('[data-peel]').forEach(b => b.addEventListener('click', () => {
   const lvl = +b.dataset.peel;
   DATA.systems.forEach(s => sysState[s.k].on = s.layer >= lvl);
@@ -581,21 +588,45 @@ function renderInfo(){
       <details class="about"><summary>${t('aboutTitle')}</summary>
         ${t('about')}
       </details></div>`;
-    syncDrawerButtons();
+    const rt = $('#right .phead-title'); if (rt) rt.textContent = t('howTo');
+    const re = $('#right .phead-titles .eyebrow'); if (re) re.textContent = t('guideBtn');
+    syncToolButtons(); syncDrawerButtons();
     return;
   }
   const P = PARTS[selected], c = CONC[P.p.c], s = SYS[c.s];
+  const seenC = new Set([P.p.c]), related = [];
+  for (const p of DATA.parts){
+    if (related.length >= 8) break;
+    if (seenC.has(p.c) || CONC[p.c].gk !== c.gk) continue;
+    seenC.add(p.c); related.push({id: p.id, name: CONC[p.c].n});
+  }
   box.innerHTML = `<div class="meta-line"><span class="sw" style="background:${s.c}"></span><span>${esc(s.n)}</span>${P.p.sd ? `<span class="meta-sep">·</span><span>${esc(SIDE[P.p.sd])}</span>` : ''}</div>
     <h2>${esc(c.n)}</h2>
     <div class="grpname">${esc(c.g)}</div>
-    <div class="actions"><button class="btn primary" data-act="focus">${t('focus')}</button><button class="btn" data-act="iso">${isolated ? t('showAll') : t('isolate')}</button><button class="btn" data-act="hide">${t('hide')}</button></div>
+    <div class="read-actions">
+      <button class="btn primary" data-act="listen"><svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8"><path d="M4 10v4h3l4 3V7l-4 3H4Z"/><path d="M15 9.5a4 4 0 0 1 0 5M17.5 7a7.5 7.5 0 0 1 0 10"/></svg>${t('listen')}</button>
+      <button class="btn" data-act="focus">${t('focus')}</button>
+      <button class="btn" data-act="iso">${isolated ? t('showAll') : t('isolate')}</button>
+    </div>
+    <div class="read-actions">
+      <button class="btn ghost" data-act="hide">${t('hide')}</button>
+      <button class="btn ghost" data-act="resetview">${t('fitView')}</button>
+    </div>
     <p class="desc">${esc(c.d)}</p>
     ${c.f.length ? `<dl class="facts">${c.f.map(([k,v]) => `<div><dt>${esc(k)}</dt><dd>${esc(v)}</dd></div>`).join('')}</dl>` : ''}
+    ${related.length ? `<div><div class="eyebrow" style="margin-bottom:7px">${t('related')}</div><div class="related">${related.map(r => `<button type="button" data-rel="${esc(r.id)}">${esc(r.name)}</button>`).join('')}</div></div>` : ''}
     <label style="display:flex;gap:8px;align-items:center;font-size:12.5px;color:var(--mut);cursor:pointer"><input type="checkbox" id="focusmode" ${focusMode?'checked':''} style="accent-color:var(--acc)"> ${t('dimRest')}</label>
     <div class="src">${t('source', esc(selected), esc(P.p.en))}</div>`;
-  box.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click', () => ({focus:focusSel, iso:toggleIsolate, hide:hideSel})[b.dataset.act]()));
+  box.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click', () => ({
+    listen: () => speak(c.n + '. ' + c.g),
+    focus: focusSel, iso: toggleIsolate, hide: hideSel,
+    resetview: () => setView('front'),
+  })[b.dataset.act]()));
+  box.querySelectorAll('[data-rel]').forEach(b => b.addEventListener('click', () => select(b.dataset.rel, null, true)));
   box.querySelector('#focusmode').addEventListener('change', e => { focusMode = e.target.checked; applyOpacity(); });
-  syncDrawerButtons();
+  const rt = $('#right .phead-title'); if (rt) rt.textContent = c.n;
+  const re = $('#right .phead-titles .eyebrow'); if (re) re.textContent = t('readEyebrow');
+  syncToolButtons(); syncDrawerButtons();
 }
 
 // ---------------------------------------------------------------- selección
@@ -618,7 +649,7 @@ function select(id, hitPoint, fly){
   $('#label .ls').textContent = [SYS[c.s].n, SIDE[P.p.sd]].filter(Boolean).join(' · ');
   syncLabelSize();
   if (fly) focusMode = true;
-  renderInfo(); refreshListStates(); applyOpacity(); requestRender();
+  renderInfo(); refreshListStates(); applyOpacity(); syncToolButtons(); requestRender();
   setDrawer('right', true);
   if (fly) focusSel();
 }
@@ -626,7 +657,7 @@ function deselect(){
   if (!selected) return;
   hlMesh.visible = false; ghost.visible = false;
   focusMode = false;
-  selected = null; anchorLocal = null; renderInfo(); refreshListStates(); applyOpacity(); requestRender();
+  selected = null; anchorLocal = null; renderInfo(); refreshListStates(); applyOpacity(); syncToolButtons(); requestRender();
   setDrawer('right', false);
 }
 function focusSel(){
@@ -655,25 +686,35 @@ function flyTo(pos, target, ms = 480){
   fly = {p0:camera.position.clone(), t0:controls.target.clone(), p1:pos, t1:target, s:performance.now(), ms: matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : ms};
   requestRender();
 }
-const VIEWS = {front:[0,0.95,3.3], back:[0,0.95,-3.3], right:[-3.3,0.95,0], left:[3.3,0.95,0], top:[0,4.2,0.35]};
-function setView(v){ const t = new THREE.Vector3(0, v==='top'?0.9:0.88, 0); flyTo(new THREE.Vector3(...VIEWS[v]), t); }
-function closeViewsMenu(){
-  const pop = $('#viewsPop'), btn = $('#btnViews');
-  if (pop && !pop.hidden){ pop.hidden = true; if (btn) btn.setAttribute('aria-expanded', 'false'); }
+const VIEWS = {front:[0,0.95,3.3], back:[0,0.95,-3.3], right:[-3.3,0.95,0], left:[3.3,0.95,0], top:[0,4.2,0.35], inferior:[0,-3.6,0.35]};
+const VIEW_FIG = {
+  front:'<svg class="fig" viewBox="0 0 32 44" aria-hidden="true"><circle cx="16" cy="6" r="3.2"/><path d="M16 9.5v12M16 21.5 11.5 40M16 21.5 20.5 40M9 13.5 16 12l7 1.5M6.5 20l2.5-5.5M25.5 20 23 14.5"/></svg>',
+  back:'<svg class="fig" viewBox="0 0 32 44" aria-hidden="true"><circle cx="16" cy="6" r="3.2"/><path d="M16 9.5v12M16 13v11M16 21.5 11.5 40M16 21.5 20.5 40M9 13.5 16 12l7 1.5M6.5 20l2.5-5.5M25.5 20 23 14.5"/></svg>',
+  right:'<svg class="fig" viewBox="0 0 32 44" aria-hidden="true"><circle cx="17" cy="6" r="3.2"/><path d="M17 9.5c-1.5 4-1.5 8 0 12M17 21.5 14 31l-2.5 9M17 21.5l2 10 1.5 8.5M17 12l-4 4-2.5 6M17 12l3 5 2.5 5"/></svg>',
+  left:'<svg class="fig" viewBox="0 0 32 44" aria-hidden="true"><circle cx="15" cy="6" r="3.2"/><path d="M15 9.5c1.5 4 1.5 8 0 12M15 21.5 12 31l-2.5 9M15 21.5l2 10 1.5 8.5M15 12l-4 4-2.5 6M15 12l3 5 2.5 5"/></svg>',
+  top:'<svg class="fig" viewBox="0 0 32 44" aria-hidden="true"><circle cx="16" cy="15" r="7"/><path d="M16 5v4M16 21v4M6 15h4M22 15h4M11 10l2.5 2.5M21 10l-2.5 2.5M11 20l2.5-2.5M21 20l-2.5-2.5"/></svg>',
+  inferior:'<svg class="fig" viewBox="0 0 32 44" aria-hidden="true"><circle cx="16" cy="15" r="7"/><path d="M16 2v7M16 21v7M4 15h6M22 15h6M8 7l4 4M24 7l-4 4M8 23l4-4M24 23l-4-4"/></svg>',
+};
+const VIEW_BADGE = {front:'A', back:'P', right:'D', left:'I', top:'S', inferior:'Inf'};
+const VIEW_KEY = {front:'front', back:'back', right:'right', left:'left', top:'top', inferior:'inferior'};
+function buildViewsUI(){
+  const grid = $('#viewsGrid'); if (!grid) return;
+  grid.innerHTML = '';
+  for (const v of ['front','back','right','left','top','inferior']){
+    const b = document.createElement('button');
+    b.type = 'button'; b.className = 'view-card'; b.dataset.view = v;
+    b.setAttribute('aria-pressed', 'false');
+    b.innerHTML = `${VIEW_FIG[v]}<span class="vname">${esc(t(VIEW_KEY[v]))}</span><span class="vb">${VIEW_BADGE[v]}</span>`;
+    b.addEventListener('click', () => setView(v));
+    grid.appendChild(b);
+  }
 }
-$('#btnViews').addEventListener('click', e => {
-  e.stopPropagation();
-  const pop = $('#viewsPop');
-  const open = pop.hidden;
-  pop.hidden = !open;
-  e.currentTarget.setAttribute('aria-expanded', String(open));
-});
-document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => { setView(b.dataset.view); closeViewsMenu(); }));
-document.addEventListener('pointerdown', e => {
-  const pop = $('#viewsPop');
-  if (!pop || pop.hidden) return;
-  if (!pop.contains(e.target) && !$('#btnViews').contains(e.target)) closeViewsMenu();
-});
+function setView(v){
+  if (!VIEWS[v]) return;
+  const tv = new THREE.Vector3(0, v==='top' ? 0.9 : 0.88, 0);
+  flyTo(new THREE.Vector3(...VIEWS[v]), tv);
+  document.querySelectorAll('.view-card').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.view === v)));
+}
 camera.position.set(0.9, 1.15, 3.1); controls.target.set(0, 0.9, 0); controls.update();
 $('#spin').addEventListener('click', e => { controls.autoRotate = !controls.autoRotate; controls.autoRotateSpeed = 1.2; e.currentTarget.setAttribute('aria-pressed', controls.autoRotate); requestRender(); });
 $('#reset').addEventListener('click', () => {
@@ -722,6 +763,7 @@ renderer.domElement.addEventListener('pointerup', e => {
   if (!down) return; const d = Math.hypot(e.clientX-down.x, e.clientY-down.y); down = null;
   if (d > 5) return;
   const h = pick(e.clientX, e.clientY);
+  if (quiz.on){ quizAnswer(h ? h.object.userData.id : null); return; }
   if (h) select(h.object.userData.id, h.point, false);
   else { deselect(); setDrawer('right', false); }
 });
@@ -745,25 +787,28 @@ function doHover(){
 addEventListener('keydown', e => {
   if (e.target.matches('input')) return;
   if (e.key === 'Escape'){
-    if ($('#viewsPop') && !$('#viewsPop').hidden) closeViewsMenu();
+    if (sectionState.on){ setSection(false); }
+    else if (quiz.on){ stopQuiz(); }
     else if (selected) deselect();
     else if ($('#right').classList.contains('open')) setDrawer('right', false);
     else if ($('#left').classList.contains('open')) setDrawer('left', false);
   }
-  else if (e.key === '/'){ e.preventDefault(); setDrawer('left', true); setTimeout(() => $('#q').focus(), 40); }
-  else if (e.key === 'l' || e.key === 'L') toggleDrawer('left');
+  else if (e.key === '/'){ e.preventDefault(); openPanel('search'); }
+  else if (e.key === 'l' || e.key === 'L') toggleLabels();
+  else if (e.key === 't' || e.key === 'T') toggleLabels();
+  else if (e.key === 'c' || e.key === 'C') setSection(!sectionState.on);
   else if (e.key === 'f' || e.key === 'F') focusSel();
   else if (e.key === 'h' || e.key === 'H') hideSel();
   else if (e.key === 'i' || e.key === 'I') toggleIsolate();
+  else if (e.key === 'r' || e.key === 'R') $('#reset').click();
 });
 
-// ---------------------------------------------------------------- paneles retráctiles y barra inferior
+// ---------------------------------------------------------------- paneles, carril y barra inferior
 function syncDrawerButtons(){
   const lOpen = $('#left').classList.contains('open');
   const rOpen = $('#right').classList.contains('open');
-  $('#btnLeft').setAttribute('aria-pressed', String(lOpen));
-  $('#btnRight').setAttribute('aria-pressed', String(rOpen));
   $('#helpBtn').setAttribute('aria-pressed', String(rOpen && !selected));
+  document.querySelectorAll('.rail-btn').forEach(b => b.setAttribute('aria-pressed', String(lOpen && b.dataset.panel === activePanel)));
 }
 function setDrawer(side, open){
   const el = $('#' + side);
@@ -779,9 +824,25 @@ function setDrawer(side, open){
   fitView();
   requestRender();
 }
-function toggleDrawer(side){
-  const el = $('#' + side);
-  if (el) setDrawer(side, !el.classList.contains('open'));
+function refreshPanelTitle(){
+  const eyebrow = $('#leftEyebrow'), title = $('#leftTitle');
+  if (!eyebrow || !title) return;
+  const map = {systems:['railSystems','panelSystems'], views:['railViews','panelViews'], search:['railSearch','panelSearch'], study:['railStudy','panelStudy']};
+  const [e, k] = map[activePanel] || map.systems;
+  eyebrow.textContent = t(e); title.textContent = t(k);
+}
+function openPanel(name){
+  activePanel = name;
+  const pane = name === 'search' ? 'Systems' : name[0].toUpperCase() + name.slice(1);
+  document.querySelectorAll('.pane').forEach(p => { p.hidden = p.id !== 'pane' + pane; });
+  setDrawer('left', true);
+  refreshPanelTitle();
+  if (name === 'search') setTimeout(() => { const q = $('#q'); if (q){ q.focus(); q.select(); } }, 80);
+  if (name === 'study') renderQuiz();
+}
+function syncRail(){
+  const lOpen = $('#left').classList.contains('open');
+  document.querySelectorAll('.rail-btn').forEach(b => b.setAttribute('aria-pressed', String(lOpen && b.dataset.panel === activePanel)));
 }
 function syncDockToggleLabel(){
   const btn = $('#dockToggle'), dock = $('#dock');
@@ -792,13 +853,26 @@ function syncDockToggleLabel(){
   btn.setAttribute('aria-label', label);
   btn.title = label;
 }
-$('#btnLeft').addEventListener('click', () => toggleDrawer('left'));
+function syncToolButtons(){
+  const has = !!selected;
+  ['#btnIsolate','#btnHide','#btnFocus'].forEach(s => { const b = $(s); if (b) b.disabled = !has; });
+  const iso = $('#btnIsolate span'); if (iso) iso.textContent = isolated ? t('showAll') : t('isolate');
+}
+let toastTimer = 0;
+function toast(msg, kind){
+  const el = $('#toast'); if (!el) return;
+  el.textContent = msg;
+  el.className = 'show' + (kind ? ' ' + kind : '');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 2200);
+}
+
+document.querySelectorAll('.rail-btn').forEach(b => b.addEventListener('click', () => {
+  const name = b.dataset.panel;
+  if (activePanel === name && $('#left').classList.contains('open')) setDrawer('left', false);
+  else openPanel(name);
+}));
 $('#closeLeft').addEventListener('click', () => setDrawer('left', false));
-$('#btnSearch').addEventListener('click', () => {
-  setDrawer('left', true);
-  setTimeout(() => { const q = $('#q'); q.focus(); q.select(); }, 60);
-});
-$('#btnRight').addEventListener('click', () => toggleDrawer('right'));
 $('#closeRight').addEventListener('click', () => setDrawer('right', false));
 $('#helpBtn').addEventListener('click', () => {
   const rOpen = $('#right').classList.contains('open');
@@ -807,16 +881,229 @@ $('#helpBtn').addEventListener('click', () => {
   setDrawer('right', true);
 });
 $('#dockToggle').addEventListener('click', () => {
-  closeViewsMenu();
   $('#dock').classList.toggle('collapsed');
   syncDockToggleLabel();
   fitView();
 });
+['#btnFocus','#btnIsolate','#btnHide'].forEach(s => $(s).addEventListener('click', () => {
+  if (s === '#btnFocus') focusSel();
+  else if (s === '#btnIsolate') toggleIsolate();
+  else hideSel();
+}));
+
+// ---------------------------------------------------------------- corte anatómico
+function updateSectionPlane(){
+  const box = bodyBox && !bodyBox.isEmpty() ? bodyBox : new THREE.Box3(new THREE.Vector3(BODY_FALLBACK.min.x, BODY_FALLBACK.min.y, BODY_FALLBACK.min.z), new THREE.Vector3(BODY_FALLBACK.max.x, BODY_FALLBACK.max.y, BODY_FALLBACK.max.z));
+  const p = sectionState.pos / 100;
+  const ax = sectionState.axis;
+  if (ax === 'sagital'){
+    const v = box.min.x + (box.max.x - box.min.x) * p;
+    clipPlane.normal.set(-1, 0, 0); clipPlane.constant = v;
+  } else if (ax === 'coronal'){
+    const v = box.min.z + (box.max.z - box.min.z) * p;
+    clipPlane.normal.set(0, 0, -1); clipPlane.constant = v;
+  } else {
+    const v = box.min.y + (box.max.y - box.min.y) * p;
+    clipPlane.normal.set(0, -1, 0); clipPlane.constant = v;
+  }
+  const out = $('#sectionValue'); if (out) out.textContent = Math.round(p * 100) + ' %';
+  requestRender();
+}
+function setSection(on){
+  sectionState.on = on;
+  const b = $('#btnSection'); if (b) b.setAttribute('aria-pressed', String(on));
+  for (const m of sysMats.values()){ m.clippingPlanes = on ? clipPlanes : null; m.needsUpdate = true; }
+  for (const m of [hlMat, ghostMat]){ m.clippingPlanes = on ? clipPlanes : null; m.needsUpdate = true; }
+  const panel = $('#sectionPanel'); if (panel) panel.classList.toggle('open', on);
+  if (on && innerWidth <= 900 && $('#left').classList.contains('open')) setDrawer('left', false);
+  updateSectionPlane();
+  if (on) toast(t('sectionOn')); else toast(t('sectionOff'));
+  requestRender();
+}
+$('#btnSection').addEventListener('click', () => setSection(!sectionState.on));
+$('#sectionClose').addEventListener('click', () => setSection(false));
+document.querySelectorAll('#sectionAxes button').forEach(b => b.addEventListener('click', () => {
+  sectionState.axis = b.dataset.axis;
+  document.querySelectorAll('#sectionAxes button').forEach(o => o.setAttribute('aria-pressed', String(o === b)));
+  updateSectionPlane();
+}));
+$('#sectionSlider').addEventListener('input', e => { sectionState.pos = +e.target.value; updateSectionPlane(); });
+$('#sectionSlider').value = String(sectionState.pos);
+
+// ---------------------------------------------------------------- etiquetas del modelo
+function hideLabels(){
+  const host = $('#multiLabels'), g = $('#multiLeaders');
+  if (host) host.innerHTML = '';
+  if (g) g.innerHTML = '';
+}
+function toggleLabels(){
+  labelsOn = !labelsOn; labelsKey = '';
+  const b = $('#btnLabels'); if (b) b.setAttribute('aria-pressed', String(labelsOn));
+  if (!labelsOn) hideLabels();
+  requestRender();
+  toast(t(labelsOn ? 'labelsOn' : 'labelsOff'));
+}
+const lv = new THREE.Vector3();
+function updateLabels(now){
+  if (!labelsOn){ return; }
+  if (now - labelsAt < 220) return;
+  labelsAt = now;
+  if (!DATA) return;
+  const host = $('#multiLabels'), g = $('#multiLeaders');
+  if (!host || !g) return;
+  const seen = new Set(), items = [];
+  const cw = innerWidth, ch = innerHeight;
+  const selC = selected && PARTS[selected] ? PARTS[selected].p.c : -1;
+  for (const id in PARTS){
+    const P = PARTS[id];
+    if (!P.mesh || !P.mesh.visible || !P.worldBox) continue;
+    if (seen.has(P.p.c) || P.p.c === selC) continue;
+    const op = (sysState[P.sys] || {}).op ?? 1;
+    if (op < 0.2 || (isolated && !isolated.has(id))) continue;
+    seen.add(P.p.c);
+    P.worldBox.getCenter(lv);
+    lv.project(camera);
+    if (lv.z > 1) continue;
+    const x = (lv.x * .5 + .5) * cw, y = (-lv.y * .5 + .5) * ch;
+    if (x < 24 || x > cw - 24 || y < 68 || y > ch - 84) continue;
+    items.push({x, y, name: CONC[P.p.c].n, col: SYS[CONC[P.p.c].s].c, id});
+  }
+  items.sort((a, b) => Math.hypot(a.x - cw/2, a.y - ch*0.42) - Math.hypot(b.x - cw/2, b.y - ch*0.42));
+  const maxLabels = cw < 700 ? 10 : cw < 1100 ? 18 : 26;
+  const list = items.slice(0, maxLabels);
+  host.innerHTML = ''; g.innerHTML = '';
+  const NS = 'http://www.w3.org/2000/svg';
+  list.forEach((it, i) => {
+    const side = it.x < cw / 2 ? -1 : 1;
+    const w = Math.max(54, 16 + it.name.length * 5.3);
+    let lx = it.x + side * 34 - (side < 0 ? w : 0);
+    let ly = it.y - 13 + ((i % 3) - 1) * 4;
+    lx = Math.max(8, Math.min(cw - w - 8, lx));
+    ly = Math.max(64, Math.min(ch - 92, ly));
+    const el = document.createElement('div');
+    el.className = 'mlabel' + (it.id === selected ? ' sel' : '');
+    el.style.transform = `translate(${lx}px, ${ly}px)`;
+    el.innerHTML = `<i style="background:${it.col}"></i><span>${esc(it.name)}</span>`;
+    host.appendChild(el);
+    const ax = side < 0 ? lx + w : lx, ay = ly + 10;
+    const ln = document.createElementNS(NS, 'line');
+    ln.setAttribute('x1', it.x.toFixed(1)); ln.setAttribute('y1', it.y.toFixed(1));
+    ln.setAttribute('x2', ax.toFixed(1)); ln.setAttribute('y2', ay.toFixed(1));
+    ln.setAttribute('stroke', it.col); ln.setAttribute('stroke-width', '0.9'); ln.setAttribute('opacity', '0.7');
+    g.appendChild(ln);
+    const dt = document.createElementNS(NS, 'circle');
+    dt.setAttribute('cx', it.x.toFixed(1)); dt.setAttribute('cy', it.y.toFixed(1)); dt.setAttribute('r', '2.1');
+    dt.setAttribute('fill', it.col);
+    g.appendChild(dt);
+  });
+}
+
+// ---------------------------------------------------------------- lectura en voz alta
+function speak(text){
+  if (!('speechSynthesis' in window)){ toast(t('listenUnavailable'), 'bad'); return; }
+  try {
+    speechSynthesis.cancel();
+    const u = new SpeechSynthesisUtterance(text);
+    u.lang = lang === 'es' ? 'es-ES' : 'en-US';
+    u.rate = 0.92; u.pitch = 1;
+    speechSynthesis.speak(u);
+  } catch (e) { toast(t('listenUnavailable'), 'bad'); }
+}
+
+// ---------------------------------------------------------------- modo práctica
+function quizPool(){
+  if (!DATA) return [];
+  return DATA.parts.filter(p => { const P = PARTS[p.id]; if (!P || !P.mesh || !isVisible(p.id)) return false; const op = (sysState[P.sys] || {}).op ?? 1; return op >= 0.2; });
+}
+function quizStats(){
+  const set = (id, v) => { const e = $('#' + id); if (e) e.textContent = String(v); };
+  set('quizBest', quiz.best); set('quizHits', quiz.hits); set('quizMisses', quiz.misses);
+  set('quizBest2', quiz.best); set('quizHits2', quiz.hits); set('quizMisses2', quiz.misses);
+  set('quizScore', `${quiz.hits}/${quiz.hits + quiz.misses}`);
+}
+function renderQuiz(){
+  if (!quiz.on){
+    $('#quizCard').classList.remove('on');
+    $('#quizIntro').hidden = false;
+    $('#quizBar').hidden = true;
+    quizStats();
+    return;
+  }
+  const P = quiz.target && PARTS[quiz.target];
+  if (!P) return;
+  const name = CONC[P.p.c].n;
+  const q = $('#quizQuestion'); if (q) q.innerHTML = esc(t('quizQuestion', name)).replace(/«(.+?)»|"(.+?)"/, m => `<span>${m}</span>`);
+  const bt = $('#quizBarText'); if (bt) bt.textContent = name;
+  $('#quizCard').classList.add('on');
+  $('#quizIntro').hidden = true;
+  $('#quizBar').hidden = false;
+  quizStats();
+}
+function nextQuiz(){
+  if (!quiz.on) return;
+  clearTimeout(quiz.timer);
+  const pool = quizPool();
+  if (!pool.length){ stopQuiz(); toast(t('quizEmpty'), 'bad'); return; }
+  quiz.target = pool[Math.floor(Math.random() * pool.length)].id;
+  const fb = $('#quizFeedback'); if (fb){ fb.textContent = ''; fb.className = 'quiz-feedback'; }
+  renderQuiz();
+}
+function startQuiz(){
+  if (!DATA) return;
+  if (!quizPool().length){ toast(t('quizEmpty'), 'bad'); if (activePanel !== 'study') openPanel('study'); renderQuiz(); return; }
+  quiz.on = true; quiz.hits = 0; quiz.misses = 0; quiz.streak = 0;
+  nextQuiz();
+  toast(t('studyEyebrow'));
+}
+function stopQuiz(){
+  if (!quiz.on) return;
+  quiz.on = false; quiz.target = null;
+  clearTimeout(quiz.timer);
+  $('#quizCard').classList.remove('on');
+  $('#quizIntro').hidden = false;
+  $('#quizBar').hidden = true;
+  quizStats();
+  toast(t('quizDone', quiz.hits, quiz.misses));
+}
+function quizAnswer(id){
+  if (!quiz.on || !quiz.target || !id) return;
+  const target = PARTS[quiz.target];
+  const clicked = PARTS[id];
+  if (!target || !clicked) return;
+  const fb = $('#quizFeedback');
+  if (clicked.p.c === target.p.c){
+    quiz.hits++; quiz.streak++; quiz.best = Math.max(quiz.best, quiz.streak);
+    if (fb){ fb.className = 'quiz-feedback ok'; fb.textContent = t('quizCorrect', CONC[target.p.c].n); }
+    quizStats();
+    clearTimeout(quiz.timer);
+    quiz.timer = setTimeout(nextQuiz, 850);
+  } else {
+    quiz.misses++; quiz.streak = 0;
+    if (fb){ fb.className = 'quiz-feedback bad'; fb.textContent = t('quizWrong', CONC[clicked.p.c].n); }
+    quizStats();
+  }
+}
+function skipQuiz(){
+  if (!quiz.on || !quiz.target) return;
+  quiz.misses++; quiz.streak = 0;
+  const name = CONC[PARTS[quiz.target].p.c].n;
+  const fb = $('#quizFeedback'); if (fb){ fb.className = 'quiz-feedback bad'; fb.textContent = t('quizReveal', name); }
+  quizStats();
+  clearTimeout(quiz.timer);
+  quiz.timer = setTimeout(nextQuiz, 900);
+}
+$('#quizStart').addEventListener('click', startQuiz);
+$('#quizSkip').addEventListener('click', skipQuiz);
+$('#quizStop').addEventListener('click', stopQuiz);
+$('#quizBarSkip').addEventListener('click', skipQuiz);
+$('#btnLabels').addEventListener('click', toggleLabels);
+
 // en móvil, encaja el cuerpo en la zona libre entre la cabecera y el panel o barra inferior
 function fitView(){
   const W = innerWidth, H = innerHeight;
   if (W > 900){ camera.clearViewOffset(); camera.zoom = 1; camera.updateProjectionMatrix(); return; }
-  const topH = document.querySelector('.top').getBoundingClientRect().bottom + 6;
+  const topbar = document.querySelector('.topbar');
+  const topH = (topbar ? topbar.getBoundingClientRect().bottom : 60) + 8;
   const pan = document.querySelector('.panel.open');
   const dock = $('#dock');
   const botLimit = pan ? pan.getBoundingClientRect().top : (dock && !dock.classList.contains('collapsed') ? dock.getBoundingClientRect().top : H - 24);
@@ -829,6 +1116,7 @@ function fitView(){
 }
 syncDrawerButtons();
 syncDockToggleLabel();
+syncToolButtons();
 fitView();
 
 // ---------------------------------------------------------------- bucle
@@ -860,7 +1148,8 @@ function tick(){
   // El pulso de selección obliga a repintar cada frame. Con renderizado por
   // software eso mantiene la CPU ocupada sin ganar fluidez: se deja estático.
   const pulseDue = selected && !SOFTWARE_GL && (now - lastPulseAt >= 16);
-  if (!moved && !needsRender && !pulseDue) return;
+  const labelsDue = labelsOn && (now - labelsAt >= 220);
+  if (!moved && !needsRender && !pulseDue && !labelsDue) return;
   needsRender = false;
   if (selected){
     lastPulseAt = now;
@@ -909,6 +1198,7 @@ function tick(){
       dot.setAttribute('cx', x); dot.setAttribute('cy', y);
     }
   } else { lab.style.transform = 'translate(-9999px,0)'; line.setAttribute('x1',-99); line.setAttribute('x2',-99); line.setAttribute('y1',-99); line.setAttribute('y2',-99); dot.setAttribute('cx',-99); }
+  updateLabels(now);
 }
 tick();
 boot().catch(err => { $('#err').hidden = false; $('#err').textContent = t('errData', err.message); console.error(err); });

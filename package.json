@@ -2,7 +2,7 @@
   "name": "anatomia-humana-en-capas",
   "version": "1.0.0",
   "private": true,
-  "description": "Atlas 3D interactivo del cuerpo humano (BodyParts3D) con capas y fichas en español.",
+  "description": "Atlas 3D interactivo del cuerpo humano (BodyParts3D) con capas, etiquetas, cortes, vistas guiadas y fichas en español e inglés.",
   "license": "MIT",
   "scripts": {
     "dev": "node server.js",

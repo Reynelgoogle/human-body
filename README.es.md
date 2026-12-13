@@ -1,8 +1,8 @@
-# Anatomía en capas
+# Atlas de Anatomía Humana
 
 🇬🇧 [English version](README.md)
 
-Atlas 3D interactivo del cuerpo humano para uso educativo. Incluye 934 estructuras anatómicas en 11 sistemas, con capas que se pueden activar y desactivar, opacidad por sistema, búsqueda y una ficha de cada estructura. **Disponible en español e inglés**: el idioma se elige según el navegador y se cambia con el botón ES/EN (o con `?lang=es`). Las fichas en inglés son una traducción de las originales en español y no han sido revisadas por especialistas.
+Atlas 3D interactivo del cuerpo humano para uso educativo. Incluye 934 estructuras anatómicas en 11 sistemas, con capas que se pueden activar y desactivar, opacidad por sistema, búsqueda, vistas guiadas (incluida la inferior), etiquetas con líneas de referencia, cortes anatómicos y un modo de práctica. **Disponible en español e inglés**: el idioma se elige según el navegador y se cambia con el botón ES/EN (o con `?lang=es`). Las fichas en inglés son una traducción de las originales en español y no han sido revisadas por especialistas.
 
 ![El atlas girando: esqueleto, órganos y músculos, con el panel de capas a la izquierda y la guía a la derecha](docs/atlas.gif)
 
