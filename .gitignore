@@ -1,6 +1,9 @@
 node_modules/
 .DS_Store
 
+# Salida del empaquetado de escritorio (Tauri)
+dist/
+
 # Salidas intermedias de herramientas/
 herramientas/BodyParts3D/
 herramientas/simp/

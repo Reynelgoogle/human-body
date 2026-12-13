@@ -322,7 +322,9 @@ async function boot(){
   let done = 0;
 
   // En file:// fetch() está bloqueado por CORS; se usan directamente los scripts models/*.js.
-  const canFetchGlb = location.protocol === 'http:' || location.protocol === 'https:';
+  // La app de escritorio (Tauri) también usa los scripts empaquetados para no
+  // depender del esquema interno del webview ni de un servidor HTTP.
+  const canFetchGlb = !window.ANAT_EMBEDDED_MODELS && (location.protocol === 'http:' || location.protocol === 'https:');
   async function fetchModel(sk){
     const expectedBytes = DATA.files[sk].bytes;
     if (canFetchGlb) {

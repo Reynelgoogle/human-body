@@ -7,9 +7,14 @@
   "scripts": {
     "dev": "node server.js",
     "start": "node server.js",
-    "build": "esbuild src/visor.js --bundle --minify --format=iife --target=es2020 --banner:js=\"/* Archivo generado desde src/visor.js con esbuild: no editar a mano. Incluye three.js (MIT). */\" --outfile=app.js"
+    "build": "esbuild src/visor.js --bundle --minify --format=iife --target=es2020 --banner:js=\"/* Archivo generado desde src/visor.js con esbuild: no editar a mano. Incluye three.js (MIT). */\" --outfile=app.js",
+    "desktop:dist": "node scripts/prepare-desktop.mjs",
+    "desktop:dev": "tauri dev",
+    "desktop:build": "tauri build",
+    "desktop:run": "tauri build --no-bundle"
   },
   "devDependencies": {
+    "@tauri-apps/cli": "^2.13.1",
     "esbuild": "^0.28.2",
     "three": "0.186.1"
   },

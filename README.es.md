@@ -15,6 +15,17 @@ Atlas 3D interactivo del cuerpo humano para uso educativo. Incluye 934 estructur
 
 Funciona sin conexión y sin instalar nada. Las tipografías van incluidas en `fonts/` (Newsreader e IBM Plex, licencia SIL OFL 1.1), así que no se contacta con ningún servidor externo.
 
+### App de escritorio
+
+También se puede empaquetar como aplicación de escritorio con [Tauri 2](https://v2.tauri.app/) (ventana nativa, sin navegador ni servidor):
+
+```
+npm ci
+npm run desktop:build
+```
+
+Los instaladores quedan en `src-tauri/target/release/bundle/` (NSIS/MSI en Windows, DMG en macOS, AppImage/deb/rpm en Linux). Para desarrollar con recarga: `npm run desktop:dev`. Requiere Rust estable y las dependencias de Tauri; instrucciones completas en [`docs/ESCRITORIO.md`](docs/ESCRITORIO.md).
+
 Para modificar el visor, edita `src/visor.js` y regenera `app.js`:
 
 ```
@@ -32,6 +43,9 @@ Para publicarlo en la web basta con subir la carpeta tal cual a cualquier alojam
 | `src/visor.js` | **Código fuente** del visor (JavaScript legible, módulo ES) |
 | `app.js` | El mismo código empaquetado con three.js, sin minificar (generado) |
 | `package.json` | Dependencias y comando para regenerar `app.js` |
+| `src-tauri/` | Proyecto de escritorio de Tauri 2 (Rust, ventana, iconos e instaladores) |
+| `scripts/prepare-desktop.mjs` | Genera `dist/` con los recursos que empaqueta Tauri |
+| `docs/ESCRITORIO.md` | Guía para compilar y publicar la app de escritorio |
 | `herramientas/` | Scripts que prepararon las mallas y las fichas (ver `herramientas/LEEME.md`) |
 | `fonts/` | Tipografías en local con sus licencias OFL |
 | `src/i18n.js` | Textos de la interfaz por idioma |
