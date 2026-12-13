@@ -10,7 +10,15 @@
 <link rel="icon" href="favicon.svg" type="image/svg+xml">
 <link rel="icon" href="favicon.ico" sizes="32x32">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
-<link rel="manifest" href="site.webmanifest">
+<script>
+// El manifiesto solo tiene sentido servido por HTTP(S); en file:// el navegador lo bloquea por CORS.
+if (location.protocol === 'http:' || location.protocol === 'https:') {
+  var manifestLink = document.createElement('link');
+  manifestLink.rel = 'manifest';
+  manifestLink.href = 'site.webmanifest';
+  document.head.appendChild(manifestLink);
+}
+</script>
 <meta property="og:type" content="website">
 <meta property="og:url" content="https://anatomia.alexisparron.com/">
 <meta property="og:title" content="Anatomía en capas · Atlas 3D del cuerpo humano">
@@ -156,6 +164,16 @@ details.about a{color:var(--acc)}
 #tip{position:fixed;left:0;top:0;z-index:6;pointer-events:none;background:rgba(10,15,20,.9);border:1px solid var(--line2);border-radius:6px;padding:4px 8px;font-size:12px;white-space:nowrap;transform:translate(-9999px,0)}
 #tip i{font-style:normal;color:var(--dim);margin-left:6px}
 
+/* ---------- aviso de renderizado por software */
+#gpuWarn{position:fixed;left:50%;transform:translateX(-50%);bottom:calc(env(safe-area-inset-bottom,0px) + 24px);z-index:8;box-sizing:border-box;display:flex;gap:10px;align-items:flex-start;width:min(560px,calc(100vw - 32px));background:rgba(30,23,11,.96);border:1px solid rgba(242,196,109,.45);border-radius:12px;padding:12px 14px;box-shadow:0 10px 34px rgba(0,0,0,.5);font-size:12.5px;line-height:1.5}
+#gpuWarn[hidden]{display:none}
+#gpuWarn .gw-ico{flex:none;color:var(--acc);font-size:15px;line-height:1.3}
+#gpuWarn b{display:block;color:var(--acc);font-weight:600;margin-bottom:2px}
+#gpuWarn .gw-txt{flex:1;color:#e8dfcb}
+#gpuWarnClose{flex:none;background:none;border:0;color:var(--mut);font:16px/1 var(--sans);cursor:pointer;padding:2px 3px;border-radius:6px}
+#gpuWarnClose:hover{color:var(--tx);background:rgba(255,255,255,.06)}
+@media (max-width:900px){#gpuWarn{bottom:calc(env(safe-area-inset-bottom,0px) + 72px)}}
+
 /* ---------- carga */
 #loader{position:fixed;left:50%;bottom:28px;transform:translateX(-50%);z-index:7;background:var(--panel);border:1px solid var(--line);border-radius:12px;padding:12px 16px;min-width:280px;backdrop-filter:blur(10px);-webkit-backdrop-filter:blur(10px);transition:opacity .5s}
 #loader.done{opacity:0;pointer-events:none}
@@ -242,8 +260,13 @@ details.about a{color:var(--acc)}
 </div>
 
 <div id="loader"><div class="lt"><span id="ltxt" data-i18n="loading">Cargando modelo anatómico…</span><span id="lpct">0 %</span></div><div class="bar"><i id="lbar"></i></div><div id="err" hidden></div></div>
+<div id="gpuWarn" role="status" hidden>
+  <span class="gw-ico" aria-hidden="true">⚠</span>
+  <div class="gw-txt"><b id="gpuWarnTitle"></b><span id="gpuWarnBody"></span></div>
+  <button id="gpuWarnClose" type="button">×</button>
+</div>
 <div class="credit" data-i18n-html="credit">Modelo 3D: <a href="https://lifesciencedb.jp/bp3d/" target="_blank" rel="noopener">BodyParts3D</a> © DBCLS · <a href="https://creativecommons.org/licenses/by-sa/2.1/jp/deed.es" target="_blank" rel="noopener">CC BY-SA 2.1 JP</a> · adaptación CC BY-SA 4.0 · simplificado para web · uso educativo, no clínico · <a href="https://github.com/niuxito/human-body" target="_blank" rel="noopener">código en GitHub</a></div>
 <script src="data/anatomia.js" defer></script>
-<script src="app.js" defer></script>
+<script src="app.js?v=2" defer></script>
 </body>
 </html>

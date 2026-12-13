@@ -45,12 +45,17 @@ function getModelEntry(name) {
   return entry;
 }
 
-function sendCompressed(req, res, entry, contentType, cacheControl) {
+function sendCompressed(req, res, entry, contentType, cacheControl, etag, lastModified) {
   const ae = req.headers['accept-encoding'] || '';
   res.setHeader('Content-Type', contentType);
   res.setHeader('Vary', 'Accept-Encoding');
   res.setHeader('Cache-Control', cacheControl);
   res.setHeader('X-Raw-Length', String(entry.raw.length));
+  if (lastModified) res.setHeader('Last-Modified', new Date(lastModified).toUTCString());
+  if (etag) {
+    res.setHeader('ETag', etag);
+    if (req.headers['if-none-match'] === etag) return res.status(304).end();
+  }
 
   if (ae.includes('br')) {
     res.setHeader('Content-Encoding', 'br');
@@ -106,14 +111,22 @@ app.use((req, res, next) => {
     staticCache.set(resolved, entry);
   }
 
-  const cacheControl = reqPath === '/index.html' ? 'public, max-age=60' : 'public, max-age=86400';
+  // El HTML y app.js se sirven sin caché larga (revalidan con ETag) para que
+  // una nueva compilación llegue al navegador sin esperar 24 h. El resto de
+  // estáticos y los modelos pueden cachearse.
+  const cacheControl = reqPath === '/index.html' || reqPath === '/app.js'
+    ? 'no-cache'
+    : 'public, max-age=86400';
+  const etag = '"' + stat.size.toString(16) + '-' + Math.round(stat.mtimeMs).toString(16) + '"';
   if (req.method === 'HEAD') {
     res.setHeader('Content-Type', contentType);
     res.setHeader('Vary', 'Accept-Encoding');
     res.setHeader('Cache-Control', cacheControl);
+    res.setHeader('ETag', etag);
+    res.setHeader('Last-Modified', new Date(stat.mtimeMs).toUTCString());
     return res.status(200).end();
   }
-  return sendCompressed(req, res, entry, contentType, cacheControl);
+  return sendCompressed(req, res, entry, contentType, cacheControl, etag, stat.mtimeMs);
 });
 
 app.use(express.static(ROOT, { maxAge: '1d' }));

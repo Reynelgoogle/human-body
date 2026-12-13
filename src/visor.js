@@ -31,8 +31,34 @@ function loadOverlay(l){
 
 // ---------------------------------------------------------------- escena
 const stage = $('#stage');
-const renderer = new THREE.WebGLRenderer({antialias:true, alpha:true, powerPreference:'high-performance'});
-renderer.setPixelRatio(Math.min(devicePixelRatio, 1.25));
+// Detección temprana del renderizador. Si el navegador dibuja por software
+// (Chrome sin aceleración gráfica → WARP/SwiftShader, llvmpipe…) el modelo
+// completo no puede ir fluido: se avisa y se recorta el coste de dibujado.
+const GPU_INFO = (() => {
+  const info = { name: '', software: false };
+  try {
+    const c = document.createElement('canvas');
+    const gl = c.getContext('webgl2') || c.getContext('webgl');
+    if (!gl) return info;
+    const ext = gl.getExtension('WEBGL_debug_renderer_info');
+    info.name = String((ext ? gl.getParameter(ext.UNMASKED_RENDERER_WEBGL) : gl.getParameter(gl.RENDERER)) || '');
+    const lose = gl.getExtension('WEBGL_lose_context'); if (lose) lose.loseContext();
+  } catch {}
+  info.software = /swiftshader|llvmpipe|softpipe|software|warp|basic render driver/i.test(info.name);
+  return info;
+})();
+const SOFTWARE_GL = GPU_INFO.software;
+// Presupuesto de píxeles: evita renderizar a 4K nativo cuando no hace falta.
+// En pantallas grandes se reduce la resolución interna manteniendo la nitidez suficiente.
+const MAX_RENDER_PIXELS = SOFTWARE_GL ? 1.8e6 : 3.5e6;
+function basePixelRatio(){
+  const area = Math.max(1, innerWidth * innerHeight);
+  const byArea = Math.sqrt(MAX_RENDER_PIXELS / area);
+  return Math.min(devicePixelRatio || 1, SOFTWARE_GL ? 1 : 1.25, Math.max(SOFTWARE_GL ? 0.5 : 0.6, byArea));
+}
+let renderScale = basePixelRatio();
+const renderer = new THREE.WebGLRenderer({antialias: !SOFTWARE_GL, alpha:true, powerPreference:'high-performance'});
+renderer.setPixelRatio(renderScale);
 renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
@@ -91,9 +117,11 @@ scene.add(root);
 })();
 
 // ---------------------------------------------------------------- estado
-let DATA, SYS = {}, CONC, PARTS = {};  // PARTS[id] = {p, c, mesh}
+let DATA, SYS = {}, CONC, PARTS = {};  // PARTS[id] = {p, mesh, worldMatrix, worldBox, range, sys}
 let BASE_SYS, BASE_CONC;
-const matCache = new Map();
+const sysMats = new Map();     // sistema -> material compartido (una draw call por sistema)
+const sysBatches = new Map();  // sistema -> lote de geometría fusionada
+const pickMat = new THREE.MeshBasicMaterial({ side: THREE.FrontSide }); // solo para raycast
 const sysState = {};   // k -> {on, op}
 const hiddenGroups = new Set();
 const hiddenParts = new Set();
@@ -122,29 +150,35 @@ function glassify(mat){
        }`);
   };
 }
-function materialFor(sysk, col){
-  const k = sysk + '|' + col;
-  if (matCache.has(k)) return matCache.get(k);
+function systemMaterialFor(sysk){
+  if (sysMats.has(sysk)) return sysMats.get(sysk);
   const rough = {esq:.58, teg:.52, mus:.44, car:.28, dig:.32, ner:.48, res:.38}[sysk] ?? .38;
   const glossy = ['car','dig','uri','res','lin','end','rep'].includes(sysk);
   const m = new THREE.MeshStandardMaterial({
-    color: new THREE.Color(col),
+    color: 0xffffff,
+    vertexColors: true,
     roughness: rough,
     metalness: glossy ? 0.06 : 0.02,
     envMapIntensity: glossy ? 0.95 : 0.65,
     side: THREE.FrontSide,
   });
   m.userData.sys = sysk; glassify(m);
-  matCache.set(k, m); return m;
+  sysMats.set(sysk, m); return m;
 }
-const hlMat = new THREE.MeshStandardMaterial({color:0xf2c46d, emissive:0xf2a13d, emissiveIntensity:.35, roughness:.32, metalness:0.05});
+const hlMat = new THREE.MeshStandardMaterial({
+  color:0xf2c46d, emissive:0xf2a13d, emissiveIntensity:.35, roughness:.32, metalness:0.05,
+  polygonOffset:true, polygonOffsetFactor:-1, polygonOffsetUnits:-1,
+});
+const hlMesh = new THREE.Mesh(new THREE.BufferGeometry(), hlMat);
+hlMesh.matrixAutoUpdate = false; hlMesh.frustumCulled = false; hlMesh.visible = false; scene.add(hlMesh);
 // silueta visible a través de otras estructuras
 const ghostMat = new THREE.MeshBasicMaterial({color:0xf2c46d, transparent:true, opacity:.22, depthTest:false, depthWrite:false});
-const ghost = new THREE.Mesh(new THREE.BufferGeometry(), ghostMat); ghost.renderOrder = 999; ghost.visible = false;
+const ghost = new THREE.Mesh(new THREE.BufferGeometry(), ghostMat);
+ghost.matrixAutoUpdate = false; ghost.frustumCulled = false; ghost.renderOrder = 999; ghost.visible = false; scene.add(ghost);
 
 function applyOpacity(){
-  for (const m of matCache.values()){
-    let op = sysState[m.userData.sys].op;
+  for (const [sys, m] of sysMats){
+    let op = sysState[sys].op;
     if (focusMode && selected) op *= 0.12;
     m.opacity = op; const tr = op < 0.999;
     if (m.transparent !== tr){ m.transparent = tr; m.needsUpdate = true; }
@@ -157,10 +191,102 @@ function isVisible(id){
   if (isolated) return isolated.has(id);
   return sysState[c.s].on && !hiddenGroups.has(c.s + '|' + c.gk) && !hiddenParts.has(id);
 }
+// Mantiene una única draw call por sistema ocultando triángulos mediante el índice.
+// Si no hay nada oculto se usa el índice completo (sin copias); si lo hay se compacta.
+function rebuildSystemIndices(){
+  for (const entry of sysBatches.values()){
+    let any = false, all = true;
+    for (const P of entry.parts){
+      if (P.mesh.visible) any = true; else all = false;
+    }
+    entry.mesh.visible = any;
+    if (!any) continue;
+    const geom = entry.mesh.geometry;
+    if (all){
+      if (geom.index !== entry.baseAttr) geom.setIndex(entry.baseAttr);
+      geom.setDrawRange(0, entry.baseCount);
+      continue;
+    }
+    let off = 0;
+    for (const P of entry.parts){
+      if (!P.mesh.visible) continue;
+      const r = P.range;
+      entry.workIndex.set(entry.baseIndex.subarray(r.start, r.start + r.count), off);
+      off += r.count;
+    }
+    entry.workAttr.needsUpdate = true;
+    if (geom.index !== entry.workAttr) geom.setIndex(entry.workAttr);
+    geom.setDrawRange(0, off);
+  }
+}
 function applyVisibility(){
   for (const id in PARTS){ const P = PARTS[id]; if (P.mesh) P.mesh.visible = isVisible(id); }
+  rebuildSystemIndices();
+  if (selected && PARTS[selected].mesh){
+    const show = PARTS[selected].mesh.visible;
+    hlMesh.visible = show; ghost.visible = show;
+  }
   refreshListStates();
   requestRender();
+}
+
+// Fusiona todas las piezas de un sistema en una sola malla con colores por vértice.
+// Así se pasa de ~934 draw calls a 11, manteniendo el picking por pieza y la
+// visibilidad individual (se compacta el índice solo cuando hace falta).
+function mergeSystem(sk, parts){
+  let vCount = 0, iCount = 0;
+  for (const P of parts){
+    const g = P.mesh.geometry;
+    vCount += g.attributes.position.count;
+    iCount += g.index ? g.index.count : g.attributes.position.count;
+  }
+  const pos = new Float32Array(vCount * 3);
+  const nor = new Float32Array(vCount * 3);
+  const col = new Float32Array(vCount * 3);
+  const baseIndex = new Uint32Array(iCount);
+  let vo = 0, io = 0;
+  const v = new THREE.Vector3(), n = new THREE.Vector3();
+  const nm = new THREE.Matrix3(), color = new THREE.Color();
+  for (const P of parts){
+    const g = P.mesh.geometry, m = P.worldMatrix;
+    nm.getNormalMatrix(m);
+    const pa = g.attributes.position, na = g.attributes.normal;
+    color.set(P.p.col);
+    const base = vo;
+    for (let i = 0; i < pa.count; i++){
+      v.fromBufferAttribute(pa, i).applyMatrix4(m);
+      pos[(vo + i) * 3] = v.x; pos[(vo + i) * 3 + 1] = v.y; pos[(vo + i) * 3 + 2] = v.z;
+      n.fromBufferAttribute(na, i).applyMatrix3(nm).normalize();
+      nor[(vo + i) * 3] = n.x; nor[(vo + i) * 3 + 1] = n.y; nor[(vo + i) * 3 + 2] = n.z;
+      col[(vo + i) * 3] = color.r; col[(vo + i) * 3 + 1] = color.g; col[(vo + i) * 3 + 2] = color.b;
+    }
+    const start = io;
+    if (g.index){
+      const ia = g.index;
+      for (let j = 0; j < ia.count; j++) baseIndex[io + j] = base + ia.getX(j);
+      io += ia.count;
+    } else {
+      for (let j = 0; j < pa.count; j++) baseIndex[io + j] = base + j;
+      io += pa.count;
+    }
+    P.range = { start, count: io - start };
+    vo += pa.count;
+  }
+  const geom = new THREE.BufferGeometry();
+  geom.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+  geom.setAttribute('normal', new THREE.BufferAttribute(nor, 3));
+  geom.setAttribute('color', new THREE.BufferAttribute(col, 3));
+  const baseAttr = new THREE.BufferAttribute(baseIndex, 1);
+  const workIndex = new Uint32Array(iCount);
+  const workAttr = new THREE.BufferAttribute(workIndex, 1).setUsage(THREE.DynamicDrawUsage);
+  geom.setIndex(baseAttr);
+  geom.setDrawRange(0, iCount);
+  geom.computeBoundingSphere();
+  const mat = systemMaterialFor(sk);
+  const mesh = new THREE.Mesh(geom, mat);
+  mesh.matrixAutoUpdate = false; mesh.updateMatrix();
+  scene.add(mesh);
+  sysBatches.set(sk, { sk, mesh, mat, parts, baseIndex, baseAttr, workIndex, workAttr, baseCount: iCount });
 }
 
 // ---------------------------------------------------------------- carga de datos
@@ -183,7 +309,8 @@ async function boot(){
   BASE_SYS = DATA.systems; BASE_CONC = DATA.concepts;
   BASE_CONC.forEach(c => c.gk = c.g);   // clave de grupo estable, independiente del idioma
   BASE_SYS.forEach(s => { sysState[s.k] = {on:true, op: s.k==='teg' ? 0.28 : 1}; });
-  DATA.parts.forEach(p => PARTS[p.id] = {p, mesh:null, worldBox:null});
+  DATA.parts.forEach(p => PARTS[p.id] = {p, mesh:null, worldMatrix:null, worldBox:null, range:null, sys:null});
+  root.updateMatrixWorld(true);
   try { await loadOverlay(lang); } catch (e) { console.warn('Sin traducción para', lang); lang = 'es'; }
   localize(); applyStatic();
   buildSystemsUI(); renderInfo(); applyOpacity();
@@ -192,35 +319,39 @@ async function boot(){
     $('#lbar').style.width = pct+'%'; $('#lpct').textContent = pct+' %'; };
   let done = 0;
 
+  // En file:// fetch() está bloqueado por CORS; se usan directamente los scripts models/*.js.
+  const canFetchGlb = location.protocol === 'http:' || location.protocol === 'https:';
   async function fetchModel(sk){
     const expectedBytes = DATA.files[sk].bytes;
-    try {
-      const res = await fetch(`models/${sk}.glb`);
-      if (res.ok){
-        const rawLen = Number(res.headers.get('X-Raw-Length')) || Math.round(expectedBytes * 0.75);
-        if (res.body){
-          const reader = res.body.getReader();
-          const chunks = [];
-          let gotRaw = 0;
-          while (true){
-            const {done: fin, value} = await reader.read();
-            if (fin) break;
-            chunks.push(value);
-            gotRaw += value.byteLength;
-            progress[sk] = Math.min(expectedBytes, Math.round((gotRaw / rawLen) * expectedBytes));
-            upd();
+    if (canFetchGlb) {
+      try {
+        const res = await fetch(`models/${sk}.glb`);
+        if (res.ok){
+          const rawLen = Number(res.headers.get('X-Raw-Length')) || Math.round(expectedBytes * 0.75);
+          if (res.body){
+            const reader = res.body.getReader();
+            const chunks = [];
+            let gotRaw = 0;
+            while (true){
+              const {done: fin, value} = await reader.read();
+              if (fin) break;
+              chunks.push(value);
+              gotRaw += value.byteLength;
+              progress[sk] = Math.min(expectedBytes, Math.round((gotRaw / rawLen) * expectedBytes));
+              upd();
+            }
+            const merged = new Uint8Array(gotRaw);
+            let off = 0;
+            for (const ch of chunks){ merged.set(ch, off); off += ch.byteLength; }
+            progress[sk] = expectedBytes; upd();
+            return merged.buffer;
           }
-          const merged = new Uint8Array(gotRaw);
-          let off = 0;
-          for (const ch of chunks){ merged.set(ch, off); off += ch.byteLength; }
+          const buf = await res.arrayBuffer();
           progress[sk] = expectedBytes; upd();
-          return merged.buffer;
+          return buf;
         }
-        const buf = await res.arrayBuffer();
-        progress[sk] = expectedBytes; upd();
-        return buf;
-      }
-    } catch {}
+      } catch {}
+    }
     // Fallback si no existe ruta .glb (p. ej. hosting estático puro)
     if (!(window.ANAT_MODELS || {})[sk]) await loadScript(`models/${sk}.js`);
     const txt = (window.ANAT_MODELS || {})[sk];
@@ -237,21 +368,26 @@ async function boot(){
       try {
         const buf = await bufPromise;
         const gltf = await loader.parseAsync(buf, '');
-        gltf.scene.matrixAutoUpdate = false;
-        root.add(gltf.scene);
         gltf.scene.updateMatrixWorld(true);
+        const parts = [], meshes = [];
         gltf.scene.traverse(o => {
-          o.matrixAutoUpdate = false;
           if (!o.isMesh) return;
           const id = PARTS[o.name] ? o.name : (o.parent && PARTS[o.parent.name] ? o.parent.name : null);
-          if (!id) return; const P = PARTS[id];
+          if (!id) return;
+          const P = PARTS[id];
           if (!o.geometry.attributes.normal) o.geometry.computeVertexNormals();
           o.geometry.computeBoundingBox();
-          o.material = materialFor(sk, P.p.col);
-          o.userData.id = id; P.mesh = o;
-          P.worldBox = new THREE.Box3().setFromObject(o);
+          o.matrixAutoUpdate = false;
+          const world = new THREE.Matrix4().multiplyMatrices(root.matrixWorld, o.matrixWorld);
+          o.matrixWorld.copy(world);
+          o.userData.id = id; o.material = pickMat;
           o.visible = isVisible(id);
+          P.mesh = o; P.worldMatrix = world; P.sys = sk;
+          P.worldBox = o.geometry.boundingBox.clone().applyMatrix4(world);
+          parts.push(P); meshes.push(o);
         });
+        for (const o of meshes) o.removeFromParent();
+        mergeSystem(sk, parts);
         applyOpacity();
         requestRender();
         done++; $('#ltxt').textContent = t('systemReady', SYS[sk].n, done, ORDER.length);
@@ -278,9 +414,13 @@ async function boot(){
   });
   await Promise.all(workers);
   await Promise.all(parsedTasks);
+  applyVisibility();
   applyOpacity();
+  renderer.compile(scene, camera);
   requestRender();
   $('#ltxt').textContent = t('modelDone'); setTimeout(()=>$('#loader').classList.add('done'), 700);
+  if (SOFTWARE_GL) setTimeout(showGpuWarn, 1700);
+  if (location.search.includes('debug')) window.__anat = { renderer, scene, camera, controls, root, PARTS, DATA, sysMats, sysBatches, sysState, hlMat, ghostMat, pick, select, deselect, applyOpacity, applyVisibility, rebuildSystemIndices, requestRender, gpu: GPU_INFO, softwareGL: SOFTWARE_GL };
   // Preconstruye árboles BVH en ratos libres para que señalar cualquier estructura sea instantáneo
   const bvhQueue = Object.values(PARTS).map(p => p.mesh).filter(m => m && !m.geometry.boundsTree);
   const scheduleIdle = window.requestIdleCallback || (fn => setTimeout(() => fn({timeRemaining: () => 4}), 16));
@@ -312,6 +452,22 @@ function applyStatic(){
   const next = LANGS[(LANGS.indexOf(lang) + 1) % LANGS.length];
   $('#lang').textContent = next.toUpperCase(); $('#lang').title = LANG_NAMES[next];
   if (DATA){ const nConc = new Set(DATA.parts.map(p => p.c)).size; $('#stats').textContent = t('stats', DATA.parts.length, nConc, DATA.systems.length); }
+  renderGpuWarn();
+}
+// Aviso (solo si el 3D se está dibujando por software): explica por qué va lento.
+function renderGpuWarn(){
+  const el = $('#gpuWarn'); if (!el) return;
+  $('#gpuWarnTitle').textContent = t('gpuWarnTitle');
+  $('#gpuWarnBody').textContent = t('gpuWarnBody');
+  const close = $('#gpuWarnClose');
+  close.setAttribute('aria-label', t('gpuWarnClose'));
+  close.title = t('gpuWarnClose');
+}
+function showGpuWarn(){
+  renderGpuWarn();
+  const el = $('#gpuWarn'); if (!el) return;
+  el.hidden = false;
+  $('#gpuWarnClose').onclick = () => { el.hidden = true; };
 }
 async function setLang(l){
   try { await loadOverlay(l); } catch (e) { console.warn('Sin traducción para', l); return; }
@@ -434,13 +590,17 @@ function renderInfo(){
 // ---------------------------------------------------------------- selección
 function select(id, hitPoint, fly){
   const P = PARTS[id]; if (!P || !P.mesh) return;
-  if (selected && PARTS[selected].mesh) PARTS[selected].mesh.material = materialFor(CONC[PARTS[selected].p.c].s, PARTS[selected].p.col);
   selected = id; labelLeft = null;
   const c = CONC[P.p.c];
   // asegurar visibilidad
   if (!isVisible(id)){ if (isolated) isolated.add(id); sysState[c.s].on = true; hiddenParts.delete(id); hiddenGroups.delete(c.s+'|'+c.gk); applyVisibility(); }
-  P.mesh.material = hlMat;
-  ghost.geometry = P.mesh.geometry; P.mesh.add(ghost); ghost.visible = true;
+  hlMesh.geometry = P.mesh.geometry;
+  hlMesh.matrix.copy(P.worldMatrix); hlMesh.matrixWorld.copy(P.worldMatrix);
+  hlMesh.visible = true;
+  ghost.geometry = P.mesh.geometry;
+  ghost.matrix.copy(P.worldMatrix); ghost.matrixWorld.copy(P.worldMatrix);
+  ghost.visible = true;
+  if (SOFTWARE_GL){ hlMat.emissiveIntensity = .35; ghostMat.opacity = .2; }
   if (hitPoint) anchorLocal = P.mesh.worldToLocal(hitPoint.clone());
   else { P.mesh.geometry.computeBoundingBox(); anchorLocal = P.mesh.geometry.boundingBox.getCenter(new THREE.Vector3()); }
   $('#label .ln').textContent = c.n;
@@ -451,13 +611,15 @@ function select(id, hitPoint, fly){
 }
 function deselect(){
   if (!selected) return;
-  const P = PARTS[selected]; if (P.mesh) P.mesh.material = materialFor(CONC[P.p.c].s, P.p.col);
-  ghost.removeFromParent(); ghost.visible = false; focusMode = false;
+  hlMesh.visible = false; ghost.visible = false;
+  focusMode = false;
   selected = null; anchorLocal = null; renderInfo(); refreshListStates(); applyOpacity(); requestRender();
 }
 function focusSel(){
   if (!selected) return;
-  const box = PARTS[selected].worldBox || new THREE.Box3().setFromObject(PARTS[selected].mesh);
+  const P = PARTS[selected];
+  let box = P.worldBox;
+  if (!box){ P.mesh.geometry.computeBoundingBox(); box = P.mesh.geometry.boundingBox.clone().applyMatrix4(P.worldMatrix); }
   const ctr = box.getCenter(new THREE.Vector3()); const size = box.getSize(new THREE.Vector3()).length();
   const dir = camera.position.clone().sub(controls.target).normalize();
   const dist = Math.max(0.5, size * 2.8);
@@ -502,12 +664,11 @@ function pick(x, y){
   for (const id in PARTS){
     const P = PARTS[id], m = P.mesh;
     if (!m || !m.visible) continue;
-    const isSel = m.material === hlMat;
-    const op = isSel ? 1 : m.material.opacity;
-    if (!isSel && op < 0.15) continue;
+    const op = sysState[P.sys].op;
+    if (op < 0.15) continue;
     if (P.worldBox && !ray.ray.intersectBox(P.worldBox, _boxPt)) continue;
     const boxDist = P.worldBox ? ray.ray.origin.distanceTo(_boxPt) : 0;
-    (isSel || op >= 0.6 ? opaque : semi).push({m, boxDist});
+    (op >= 0.6 ? opaque : semi).push({m, boxDist});
   }
   const testList = list => {
     list.sort((a, b) => a.boxDist - b.boxDist);
@@ -588,12 +749,19 @@ function layout(){
 layout(); fitView();
 
 // ---------------------------------------------------------------- bucle
-addEventListener('resize', () => { renderer.setSize(innerWidth, innerHeight); camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix(); layout(); fitView(); if (selected) syncLabelSize(); requestRender(); });
+addEventListener('resize', () => {
+  renderScale = basePixelRatio();
+  renderer.setPixelRatio(renderScale);
+  renderer.setSize(innerWidth, innerHeight);
+  camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
+  layout(); fitView(); if (selected) syncLabelSize(); requestRender();
+});
 const v3 = new THREE.Vector3(), T0 = performance.now();
-let lastPulseAt = 0;
+let lastPulseAt = 0, lastTickAt = performance.now(), perfAcc = 0, perfN = 0, lastQualityAt = 0;
 function tick(){
   requestAnimationFrame(tick);
   const now = performance.now();
+  const dt = now - lastTickAt; lastTickAt = now;
   let moved = false;
   if (fly){
     let k = Math.min(1, (now - fly.s) / fly.ms);
@@ -605,7 +773,9 @@ function tick(){
   }
   if (controls.update()) moved = true;
   if (controls.autoRotate) moved = true;
-  const pulseDue = selected && (now - lastPulseAt >= 50);
+  // El pulso de selección obliga a repintar cada frame. Con renderizado por
+  // software eso mantiene la CPU ocupada sin ganar fluidez: se deja estático.
+  const pulseDue = selected && !SOFTWARE_GL && (now - lastPulseAt >= 16);
   if (!moved && !needsRender && !pulseDue) return;
   needsRender = false;
   if (selected){
@@ -615,6 +785,24 @@ function tick(){
     ghostMat.opacity = 0.16 + 0.08 * Math.sin(t * 3.2);
   }
   renderer.render(scene, camera);
+  // Resolución dinámica: si el dispositivo no llega a 60 fps se baja el
+  // framebuffer; si sobra margen se vuelve a subir. Solo actúa mientras se
+  // está renderizando de forma continua (órbita, giro o pulso de selección).
+  if (!document.hidden && dt > 0 && dt < 100 && (moved || pulseDue)){
+    perfAcc += dt; perfN++;
+  }
+  if (perfN >= 45 && now - lastQualityAt > 900){
+    const avg = perfAcc / perfN; perfAcc = 0; perfN = 0;
+    const base = basePixelRatio();
+    let next = renderScale;
+    if (avg > 20 && renderScale > 0.55) next = Math.max(0.5, renderScale * 0.88);
+    else if (avg < 17.6 && renderScale < base - 0.01) next = Math.min(base, renderScale * 1.06);
+    if (Math.abs(next - renderScale) > 0.01){
+      renderScale = next; lastQualityAt = now;
+      renderer.setPixelRatio(renderScale);
+      requestRender();
+    }
+  }
   // etiqueta
   const lab = $('#label'), line = $('#lline'), dot = $('#ldot');
   if (selected && anchorLocal && PARTS[selected].mesh.visible){
