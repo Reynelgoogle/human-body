@@ -63,6 +63,8 @@ renderer.setSize(innerWidth, innerHeight);
 renderer.toneMapping = THREE.ACESFilmicToneMapping;
 renderer.toneMappingExposure = 1.05;
 stage.appendChild(renderer.domElement);
+renderer.domElement.addEventListener('webglcontextlost', e => { e.preventDefault(); }, false);
+renderer.domElement.addEventListener('webglcontextrestored', () => { requestRender(); }, false);
 const scene = new THREE.Scene();
 const pmrem = new THREE.PMREMGenerator(renderer);
 const envScene = new RoomEnvironment();
@@ -451,7 +453,9 @@ function applyStatic(){
   document.querySelectorAll('[data-i18n-attr]').forEach(el => el.dataset.i18nAttr.split(';').forEach(p => { const [a, k] = p.split(':'); el.setAttribute(a, t(k)); }));
   const next = LANGS[(LANGS.indexOf(lang) + 1) % LANGS.length];
   $('#lang').textContent = next.toUpperCase(); $('#lang').title = LANG_NAMES[next];
-  if (DATA){ const nConc = new Set(DATA.parts.map(p => p.c)).size; $('#stats').textContent = t('stats', DATA.parts.length, nConc, DATA.systems.length); }
+  const st = $('#stats');
+  if (DATA && st){ const nConc = new Set(DATA.parts.map(p => p.c)).size; st.textContent = t('stats', DATA.parts.length, nConc, DATA.systems.length); }
+  syncDockToggleLabel();
   renderGpuWarn();
 }
 // Aviso (solo si el 3D se está dibujando por software): explica por qué va lento.
@@ -524,7 +528,7 @@ function buildSystemsUI(){
 function partButton(p){
   const b = document.createElement('button'); b.className = 'pitem'; b.dataset.id = p.id;
   b.innerHTML = `<span class="dot" style="background:${p.col}"></span><span>${esc(CONC[p.c].n)}</span><span class="sd">${SIDE_SHORT[p.sd]}</span>`;
-  b.addEventListener('click', () => { select(p.id, null, true); showTab('right'); });
+  b.addEventListener('click', () => { select(p.id, null, true); });
   return b;
 }
 function refreshListStates(){
@@ -558,9 +562,12 @@ $('#q').addEventListener('input', e => {
 function renderInfo(){
   const box = $('#info');
   if (!selected){
+    const nConc = DATA ? new Set(DATA.parts.map(p => p.c)).size : 0;
+    const statsHtml = DATA ? `<div class="guide-stats" id="stats">${esc(t('stats', DATA.parts.length, nConc, DATA.systems.length))}</div>` : '';
     box.innerHTML = `<div class="empty" style="display:flex;flex-direction:column;gap:14px">
       <div class="eyebrow">${t('howTo')}</div>
       <h2>${t('selectAny')}</h2>
+      ${statsHtml}
       <ul class="howto">
         <li><span>①</span><span>${t('how1')}</span></li>
         <li><span>②</span><span>${t('how2')}</span></li>
@@ -572,10 +579,11 @@ function renderInfo(){
       <details class="about"><summary>${t('aboutTitle')}</summary>
         ${t('about')}
       </details></div>`;
+    syncDrawerButtons();
     return;
   }
   const P = PARTS[selected], c = CONC[P.p.c], s = SYS[c.s];
-  box.innerHTML = `<div class="tags"><span class="tag"><span class="sw" style="background:${s.c}"></span>${esc(s.n)}</span>${P.p.sd ? `<span class="tag">${SIDE[P.p.sd]}</span>` : ''}</div>
+  box.innerHTML = `<div class="meta-line"><span class="sw" style="background:${s.c}"></span><span>${esc(s.n)}</span>${P.p.sd ? `<span class="meta-sep">·</span><span>${esc(SIDE[P.p.sd])}</span>` : ''}</div>
     <h2>${esc(c.n)}</h2>
     <div class="grpname">${esc(c.g)}</div>
     <div class="actions"><button class="btn primary" data-act="focus">${t('focus')}</button><button class="btn" data-act="iso">${isolated ? t('showAll') : t('isolate')}</button><button class="btn" data-act="hide">${t('hide')}</button></div>
@@ -585,6 +593,7 @@ function renderInfo(){
     <div class="src">${t('source', esc(selected), esc(P.p.en))}</div>`;
   box.querySelectorAll('[data-act]').forEach(b => b.addEventListener('click', () => ({focus:focusSel, iso:toggleIsolate, hide:hideSel})[b.dataset.act]()));
   box.querySelector('#focusmode').addEventListener('change', e => { focusMode = e.target.checked; applyOpacity(); });
+  syncDrawerButtons();
 }
 
 // ---------------------------------------------------------------- selección
@@ -606,14 +615,17 @@ function select(id, hitPoint, fly){
   $('#label .ln').textContent = c.n;
   $('#label .ls').textContent = [SYS[c.s].n, SIDE[P.p.sd]].filter(Boolean).join(' · ');
   syncLabelSize();
+  if (fly) focusMode = true;
   renderInfo(); refreshListStates(); applyOpacity(); requestRender();
-  if (fly){ focusMode = true; applyOpacity(); renderInfo(); focusSel(); }
+  setDrawer('right', true);
+  if (fly) focusSel();
 }
 function deselect(){
   if (!selected) return;
   hlMesh.visible = false; ghost.visible = false;
   focusMode = false;
   selected = null; anchorLocal = null; renderInfo(); refreshListStates(); applyOpacity(); requestRender();
+  setDrawer('right', false);
 }
 function focusSel(){
   if (!selected) return;
@@ -643,7 +655,23 @@ function flyTo(pos, target, ms = 480){
 }
 const VIEWS = {front:[0,0.95,3.3], back:[0,0.95,-3.3], right:[-3.3,0.95,0], left:[3.3,0.95,0], top:[0,4.2,0.35]};
 function setView(v){ const t = new THREE.Vector3(0, v==='top'?0.9:0.88, 0); flyTo(new THREE.Vector3(...VIEWS[v]), t); }
-document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => setView(b.dataset.view)));
+function closeViewsMenu(){
+  const pop = $('#viewsPop'), btn = $('#btnViews');
+  if (pop && !pop.hidden){ pop.hidden = true; if (btn) btn.setAttribute('aria-expanded', 'false'); }
+}
+$('#btnViews').addEventListener('click', e => {
+  e.stopPropagation();
+  const pop = $('#viewsPop');
+  const open = pop.hidden;
+  pop.hidden = !open;
+  e.currentTarget.setAttribute('aria-expanded', String(open));
+});
+document.querySelectorAll('[data-view]').forEach(b => b.addEventListener('click', () => { setView(b.dataset.view); closeViewsMenu(); }));
+document.addEventListener('pointerdown', e => {
+  const pop = $('#viewsPop');
+  if (!pop || pop.hidden) return;
+  if (!pop.contains(e.target) && !$('#btnViews').contains(e.target)) closeViewsMenu();
+});
 camera.position.set(0.9, 1.15, 3.1); controls.target.set(0, 0.9, 0); controls.update();
 $('#spin').addEventListener('click', e => { controls.autoRotate = !controls.autoRotate; controls.autoRotateSpeed = 1.2; e.currentTarget.setAttribute('aria-pressed', controls.autoRotate); requestRender(); });
 $('#reset').addEventListener('click', () => {
@@ -692,8 +720,8 @@ renderer.domElement.addEventListener('pointerup', e => {
   if (!down) return; const d = Math.hypot(e.clientX-down.x, e.clientY-down.y); down = null;
   if (d > 5) return;
   const h = pick(e.clientX, e.clientY);
-  if (h) { select(h.object.userData.id, h.point, false); if (innerWidth <= 900) showTab('right'); }
-  else deselect();
+  if (h) select(h.object.userData.id, h.point, false);
+  else { deselect(); setDrawer('right', false); }
 });
 renderer.domElement.addEventListener('pointermove', e => {
   if (e.pointerType !== 'mouse' || down) return;
@@ -714,39 +742,92 @@ function doHover(){
 }
 addEventListener('keydown', e => {
   if (e.target.matches('input')) return;
-  if (e.key === 'Escape') deselect();
+  if (e.key === 'Escape'){
+    if ($('#viewsPop') && !$('#viewsPop').hidden) closeViewsMenu();
+    else if (selected) deselect();
+    else if ($('#right').classList.contains('open')) setDrawer('right', false);
+    else if ($('#left').classList.contains('open')) setDrawer('left', false);
+  }
+  else if (e.key === '/'){ e.preventDefault(); setDrawer('left', true); setTimeout(() => $('#q').focus(), 40); }
+  else if (e.key === 'l' || e.key === 'L') toggleDrawer('left');
   else if (e.key === 'f' || e.key === 'F') focusSel();
   else if (e.key === 'h' || e.key === 'H') hideSel();
   else if (e.key === 'i' || e.key === 'I') toggleIsolate();
 });
 
-// ---------------------------------------------------------------- pestañas móvil
-function showTab(t){
-  if (innerWidth > 900) return;
-  ['left','right'].forEach(k => $('#'+k).classList.toggle('show', k === t));
-  document.querySelectorAll('[data-tab]').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.tab === t)));
-  fitView();
+// ---------------------------------------------------------------- paneles retráctiles y barra inferior
+function syncDrawerButtons(){
+  const lOpen = $('#left').classList.contains('open');
+  const rOpen = $('#right').classList.contains('open');
+  $('#btnLeft').setAttribute('aria-pressed', String(lOpen));
+  $('#btnRight').setAttribute('aria-pressed', String(rOpen));
+  $('#helpBtn').setAttribute('aria-pressed', String(rOpen && !selected));
 }
-// en móvil, encaja el cuerpo en la zona libre entre la cabecera y el panel inferior
+function setDrawer(side, open){
+  const el = $('#' + side);
+  if (!el) return;
+  if (open && innerWidth <= 900){
+    const other = side === 'left' ? 'right' : 'left';
+    const oel = $('#' + other);
+    if (oel){ oel.classList.remove('open'); oel.setAttribute('aria-hidden', 'true'); }
+  }
+  el.classList.toggle('open', open);
+  el.setAttribute('aria-hidden', String(!open));
+  syncDrawerButtons();
+  fitView();
+  requestRender();
+}
+function toggleDrawer(side){
+  const el = $('#' + side);
+  if (el) setDrawer(side, !el.classList.contains('open'));
+}
+function syncDockToggleLabel(){
+  const btn = $('#dockToggle'), dock = $('#dock');
+  if (!btn || !dock) return;
+  const col = dock.classList.contains('collapsed');
+  const label = t(col ? 'showDock' : 'hideDock');
+  btn.setAttribute('aria-pressed', String(col));
+  btn.setAttribute('aria-label', label);
+  btn.title = label;
+}
+$('#btnLeft').addEventListener('click', () => toggleDrawer('left'));
+$('#closeLeft').addEventListener('click', () => setDrawer('left', false));
+$('#btnSearch').addEventListener('click', () => {
+  setDrawer('left', true);
+  setTimeout(() => { const q = $('#q'); q.focus(); q.select(); }, 60);
+});
+$('#btnRight').addEventListener('click', () => toggleDrawer('right'));
+$('#closeRight').addEventListener('click', () => setDrawer('right', false));
+$('#helpBtn').addEventListener('click', () => {
+  const rOpen = $('#right').classList.contains('open');
+  if (rOpen && !selected) { setDrawer('right', false); return; }
+  if (selected) deselect();
+  setDrawer('right', true);
+});
+$('#dockToggle').addEventListener('click', () => {
+  closeViewsMenu();
+  $('#dock').classList.toggle('collapsed');
+  syncDockToggleLabel();
+  fitView();
+});
+// en móvil, encaja el cuerpo en la zona libre entre la cabecera y el panel o barra inferior
 function fitView(){
   const W = innerWidth, H = innerHeight;
   if (W > 900){ camera.clearViewOffset(); camera.zoom = 1; camera.updateProjectionMatrix(); return; }
   const topH = document.querySelector('.top').getBoundingClientRect().bottom + 6;
-  const pan = document.querySelector('.panel.show');
-  const botH = pan ? H - pan.getBoundingClientRect().top + 8 : 64;
+  const pan = document.querySelector('.panel.open');
+  const dock = $('#dock');
+  const botLimit = pan ? pan.getBoundingClientRect().top : (dock && !dock.classList.contains('collapsed') ? dock.getBoundingClientRect().top : H - 24);
+  const botH = Math.max(24, H - botLimit + 8);
   const free = Math.max(120, H - topH - botH);
   camera.zoom = Math.min(1, free / H * 1.08);
   camera.setViewOffset(W, H, 0, (botH - topH) / 2, W, H);
   camera.updateProjectionMatrix();
   requestRender();
 }
-document.querySelectorAll('[data-tab]').forEach(b => b.addEventListener('click', () => showTab(b.dataset.tab)));
-function layout(){
-  if (innerWidth > 900){ $('#left').classList.add('show'); $('#right').classList.add('show'); }
-  else if (!document.querySelector('[data-tab][aria-pressed="true"]')) showTab('left');
-  else showTab(document.querySelector('[data-tab][aria-pressed="true"]').dataset.tab);
-}
-layout(); fitView();
+syncDrawerButtons();
+syncDockToggleLabel();
+fitView();
 
 // ---------------------------------------------------------------- bucle
 addEventListener('resize', () => {
@@ -754,7 +835,8 @@ addEventListener('resize', () => {
   renderer.setPixelRatio(renderScale);
   renderer.setSize(innerWidth, innerHeight);
   camera.aspect = innerWidth/innerHeight; camera.updateProjectionMatrix();
-  layout(); fitView(); if (selected) syncLabelSize(); requestRender();
+  if (innerWidth <= 900 && $('#left').classList.contains('open') && $('#right').classList.contains('open')) setDrawer('left', false);
+  fitView(); if (selected) syncLabelSize(); requestRender();
 });
 const v3 = new THREE.Vector3(), T0 = performance.now();
 let lastPulseAt = 0, lastTickAt = performance.now(), perfAcc = 0, perfN = 0, lastQualityAt = 0;
@@ -813,8 +895,12 @@ function tick(){
       if (labelLeft === null || Math.abs(x - innerWidth*0.5) > 40) labelLeft = x > innerWidth*0.5;
       const leftSide = labelLeft;
       let lx = leftSide ? x - 70 - w : x + 70, ly = y - 70 - hgt/2;
-      const minX = innerWidth > 900 ? 362 : 12, maxX = innerWidth > 900 ? innerWidth - 392 : innerWidth - 12;
-      lx = Math.max(minX, Math.min(maxX - w, lx)); ly = Math.max(90, Math.min(innerHeight - hgt - 70, ly));
+      const leftOpen = innerWidth > 900 && $('#left').classList.contains('open');
+      const rightOpen = innerWidth > 900 && $('#right').classList.contains('open');
+      const minX = leftOpen ? 368 : 16, maxX = rightOpen ? innerWidth - 396 : innerWidth - 16;
+      const dockEl = $('#dock');
+      const botPad = dockEl && !dockEl.classList.contains('collapsed') ? 96 : 34;
+      lx = Math.max(minX, Math.min(maxX - w, lx)); ly = Math.max(68, Math.min(innerHeight - hgt - botPad, ly));
       lab.style.transform = `translate(${lx}px, ${ly}px)`;
       const ax = leftSide ? lx + w : lx, ay = ly + hgt/2;
       line.setAttribute('x1', x); line.setAttribute('y1', y); line.setAttribute('x2', ax); line.setAttribute('y2', ay);
