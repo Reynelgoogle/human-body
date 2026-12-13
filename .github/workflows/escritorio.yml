@@ -47,7 +47,7 @@ jobs:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
           tagName: ${{ github.ref_type == 'tag' && github.ref_name || '' }}
-          releaseName: ${{ github.ref_type == 'tag' && format('Anatomía en capas {0}', github.ref_name) || '' }}
+          releaseName: ${{ github.ref_type == 'tag' && format('Atlas de Anatomía Humana {0}', github.ref_name) || '' }}
           releaseBody: 'Instaladores de la app de escritorio. Sin firmar: Windows puede mostrar SmartScreen y macOS requerirá abrir la app con clic derecho → Abrir.'
           releaseDraft: true
           prerelease: false

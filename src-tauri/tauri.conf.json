@@ -1,6 +1,6 @@
 {
   "$schema": "../node_modules/@tauri-apps/cli/config.schema.json",
-  "productName": "Anatomía en capas",
+  "productName": "Atlas de Anatomía Humana",
   "version": "1.0.0",
   "identifier": "com.alexisparron.anatomia",
   "build": {
@@ -14,7 +14,7 @@
     "windows": [
       {
         "label": "main",
-        "title": "Anatomía en capas",
+        "title": "Atlas de Anatomía Humana",
         "width": 1280,
         "height": 820,
         "minWidth": 900,
@@ -24,7 +24,7 @@
         "maximizable": true,
         "fullscreen": false,
         "theme": "Dark",
-        "backgroundColor": "#090e13",
+        "backgroundColor": "#060c12",
         "zoomHotkeysEnabled": false,
         "devtools": false
       }
@@ -38,7 +38,7 @@
     "targets": "all",
     "category": "Education",
     "shortDescription": "Atlas 3D interactivo del cuerpo humano",
-    "longDescription": "Atlas 3D interactivo del cuerpo humano con 934 estructuras anatómicas en 11 sistemas, capas, opacidad, búsqueda y fichas en español e inglés. Uso educativo, no clínico.",
+    "longDescription": "Atlas 3D interactivo del cuerpo humano con 934 estructuras anatómicas en 11 sistemas, capas, opacidad, búsqueda, vistas guiadas, etiquetas, cortes anatómicos, modo de práctica y fichas en español e inglés. Uso educativo, no clínico.",
     "copyright": "© 2026 Alexis Parrón · Código MIT · Mallas y fichas CC BY-SA 4.0",
     "license": "MIT",
     "licenseFile": "../LICENSE-codigo.txt",
